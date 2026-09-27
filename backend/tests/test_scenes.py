@@ -1,0 +1,209 @@
+import asyncio
+
+from PIL import Image
+
+from app import bible as bible_mod
+from app import comfy, pipeline, settings, sheets
+from app.models import Chapter, Series
+
+
+def _bible():
+    return {
+        "style": {"positive_prefix": "masterpiece", "negative": "lowres"},
+        "characters": [{"id": "leylin", "name": "Leylin", "gender": "male",
+                        "looks": [{"id": "leylin_v1", "appearance_tags": "1boy, brown hair", "outfit_tags": "tunic"}]}],
+        "locations": [{"id": "carriage", "name": "Carriage", "tags": "wooden plank walls",
+                       "lightings": [{"id": "day", "tags": "sunlight through plank gaps"}]}],
+    }
+
+
+def test_scene_lightings_are_shared_and_new_ones_added():
+    scenes = [{"id": "s1", "location": "carriage", "lighting": "day", "lighting_tags": "different words"},
+              {"id": "s2", "location": "carriage", "lighting": "Late Night", "lighting_tags": "moonlight"},
+              {"id": "s3", "location": "nowhere", "lighting": "day", "lighting_tags": ""}]
+    b = bible_mod.apply_scenes(_bible(), scenes)
+    lightings = b["locations"][0]["lightings"]
+    assert lightings == [{"id": "day", "tags": "sunlight through plank gaps"}, {"id": "late_night", "tags": "moonlight"}]
+    assert scenes[1]["lighting"] == "late_night"
+    assert set(bible_mod.sets(b)) == {"carriage/day", "carriage/late_night"}
+
+
+def test_panel_place_uses_the_bible_lighting():
+    b = _bible()
+    script = {"scenes": [{"id": "s1", "location": "carriage", "lighting": "day", "lighting_tags": "ignored"}]}
+    loc, lighting = bible_mod.panel_place(b, script, {"scene": "s1"})
+    assert loc["id"] == "carriage" and lighting["tags"] == "sunlight through plank gaps"
+    # Scripts from before scenes name the location directly.
+    assert bible_mod.panel_place(b, {}, {"location": "carriage"}) == (b["locations"][0], None)
+
+
+def test_unknown_panel_scenes_continue_the_previous_scene():
+    script = {"scenes": [{"id": "s1"}, {"id": "s2"}],
+              "panels": [{"scene": "x"}, {"scene": "s2"}, {"scene": "s9"}, {}]}
+    assert [p["scene"] for p in bible_mod.normalize_scenes(script)["panels"]] == ["s1", "s2", "s2", "s2"]
+
+
+def _chapter(panels):
+    return Chapter(series_id=77, number=1, url="u", script={
+        "scenes": [{"id": "s1", "location": "carriage", "lighting": "day", "lighting_tags": ""}], "panels": panels})
+
+
+def test_panels_are_drawn_in_their_scene(monkeypatch):
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    series = Series(id=77, title="t", start_url="u", bible=_bible())
+    cast = [{"look": "leylin_v1", "position": "center", "pose": "sitting"}]
+    ch = _chapter([{"shot": "wide", "scene": "s1", "cast": [], "art_prompt": "high angle"},
+                   {"shot": "close-up", "scene": "s1", "cast": cast, "art_prompt": "face focus"}])
+    assert pipeline.sets_needed(series, [ch]) == ["carriage/day"]
+
+    job = pipeline.panel_job(series, ch, 0)
+    assert "wooden plank walls" in job.positive and "sunlight through plank gaps" in job.positive
+    assert job.init_image is None and not job.refs  # no location sheet yet
+
+    plate = pipeline.set_path(77, "carriage/day")
+    plate.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", pipeline.SET_SIZE).save(plate)
+    wide, close = pipeline.panel_job(series, ch, 0), pipeline.panel_job(series, ch, 1)
+    assert wide.init_image and Image.open(wide.init_image).size == (wide.width, wide.height)
+    assert wide.denoise == pipeline.SET_DENOISE
+    assert [r.weight for r in wide.refs] == [pipeline.SET_WEIGHT["wide"]]
+    assert close.init_image is None and close.refs[-1].images == [plate]
+    assert close.refs[-1].weight == pipeline.SET_WEIGHT["close-up"]
+
+
+def test_drawing_goes_from_the_smallest_pieces_up(monkeypatch):
+    """Parts before entries, entries before the look and place that show them."""
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    drawn = []
+
+    async def fake_render(job, out):
+        drawn.append((out.relative_to(pipeline.config.series_dir(78)).as_posix(), job))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height)).save(out)
+
+    async def no_models(kind):
+        return []
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    monkeypatch.setattr(comfy, "models", no_models)
+    bible = _bible()
+    bible["materials"] = [{"id": "star_iron", "name": "Star iron", "tags": "dark metal"}]
+    bible["races"] = [{"id": "elf", "name": "Elf", "tags": "pointy ears"}]
+    bible["factions"] = [{"id": "order", "name": "Order", "tags": "white robe", "parts": ["elf"]}]
+    bible["items"] = [{"id": "banner", "name": "Banner", "tags": "banner, crest", "parts": ["star_iron"]}]
+    bible["characters"][0]["looks"][0]["entries"] = ["order"]
+    bible["locations"][0]["entries"] = ["banner"]
+    series = Series(id=78, title="t", start_url="u", bible=bible)
+
+    async def draw_all():
+        while await pipeline.draw_next_reference(series, ["leylin_v1"], use_refs=True):
+            pass
+        while await pipeline.draw_next_set(series, ["carriage/day"]):
+            pass
+
+    asyncio.run(draw_all())
+    order = [path for path, _ in drawn]
+    assert order == ["entries/races/elf.png", "entries/factions/order.png", "looks/leylin_v1/body.png",
+                     "looks/leylin_v1/face.png", "entries/materials/star_iron.png", "entries/items/banner.png",
+                     "locations/carriage/day.png"]
+    jobs = dict(drawn)
+    assert "pointy ears" in jobs["entries/factions/order.png"].positive  # a part's tags carry up
+    body = jobs["looks/leylin_v1/body.png"]
+    # A faction brings its race, not its uniform: the look's outfit says what the person wears.
+    assert "white robe" not in body.positive and "pointy ears" in body.positive
+    assert [r.images for r in body.refs] == [[pipeline.config.series_dir(78) / "entries/races/elf.png"]]
+    assert "dark metal" in jobs["locations/carriage/day.png"].positive
+    # An object is drawn once, inside a box that leaves no room for copies of it.
+    banner = jobs["entries/items/banner.png"]
+    assert (banner.width, banner.height) == sheets.OBJECT_SIZE and banner.canvas_mask is not None
+
+
+def test_entry_pictures_plain_objects_and_abilities_in_use(monkeypatch):
+    """Objects are plain unless their tags say otherwise; only abilities with a look get a picture,
+    showing their owner using them."""
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    drawn = {}
+
+    async def fake_render(job, out):
+        drawn[out.stem] = job
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height)).save(out)
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    bible = _bible()
+    bible["style"].update(positive_prefix="masterpiece, detailed eyes", setting_tags="medieval, european fantasy")
+    bible["items"] = [{"id": "sword", "name": "Sword", "tags": "sword, plain steel blade"},
+                      {"id": "gem", "name": "Gem", "tags": "gem, glowing"}]
+    bible["abilities"] = [{"id": "breathing", "name": "Breathing", "tags": "black sweat"},
+                          {"id": "vision", "name": "Vision", "tags": "blue wireframe", "owner": "leylin",
+                           "picture": True}]
+    series = Series(id=79, title="t", start_url="u", bible=bible)
+
+    async def draw_all():
+        while await pipeline.draw_next_entry(series, ["sword", "gem", "breathing", "vision"]):
+            pass
+
+    asyncio.run(draw_all())
+    assert set(drawn) == {"sword", "gem", "vision"}  # a breathing method has no picture of its own
+    sword, gem, vision = drawn["sword"], drawn["gem"], drawn["vision"]
+    assert "detailed eyes" not in sword.positive and "fantasy" not in sword.positive
+    assert "ornate" in sword.negative and "glowing" in sword.negative
+    assert "glowing" not in gem.negative  # asked for by its tags
+    assert "1boy" in vision.positive and "brown hair" in vision.positive and "blue wireframe" in vision.positive
+
+
+def test_creatures_are_drawn_like_cast_and_overlays_left_to_the_letterer(monkeypatch):
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    bible = _bible()
+    bible["monsters"] = [{"id": "wolf", "name": "Wolf", "tags": "black wolf, red eyes"}]
+    bible["others"] = [{"id": "window", "name": "Window", "tags": "blue system window", "overlay": True}]
+    series = Series(id=80, title="t", start_url="u", bible=bible)
+    sheet = pipeline.entry_path(80, "monsters", "wolf")
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (sheets.OBJECT.width, sheets.OBJECT.height)).save(sheet)
+    panels = bible_mod.normalize_panels(bible, [{
+        "shot": "medium", "scene": "s1", "art_prompt": "",
+        "cast": [{"look": "leylin_v1", "position": "left", "pose": "standing"}],
+        "creatures": [{"entry": "wolf", "position": "right", "pose": "snarling"},
+                      {"entry": "window", "position": "center", "pose": ""}],  # not a creature: dropped
+        "entries": ["wolf", "window"]}])
+    assert [c["entry"] for c in panels[0]["creatures"]] == ["wolf"]
+    ch = _chapter(panels)
+    assert "wolf" in pipeline.entries_needed(series, [ch])
+
+    job = pipeline.panel_job(series, ch, 0)
+    assert "black wolf" in job.positive and "snarling" in job.positive
+    assert "solo" not in job.positive  # the boy isn't alone
+    assert "blue system window" not in job.positive  # pasted over the panel instead
+    wolf_ref = job.refs[-1]
+    assert wolf_ref.weight == pipeline.CREATURE_WEIGHT and wolf_ref.mask is not None
+    assert wolf_ref.images == [sheets.views(sheet, sheets.OBJECT)["front"]]
+    assert len(job.regions) == 2  # the boy's and the wolf's
+
+    window = pipeline.entry_path(80, "others", "window")
+    window.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8)).save(window)
+    assert pipeline.panel_overlays(series, panels[0]) == [window]
+
+
+def test_overlay_pictures_glow(monkeypatch):
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    drawn = {}
+
+    async def fake_render(job, out):
+        drawn[out.stem] = job
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height)).save(out)
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    bible = _bible()
+    bible["others"] = [{"id": "window", "name": "Window", "tags": "blue system window", "overlay": True},
+                       {"id": "seal", "name": "Seal", "tags": "red seal"}]
+    series = Series(id=81, title="t", start_url="u", bible=bible)
+
+    async def draw_all():
+        while await pipeline.draw_next_entry(series, ["window", "seal"]):
+            pass
+
+    asyncio.run(draw_all())
+    assert "glowing" in drawn["window"].positive and "glowing" not in drawn["seal"].positive

@@ -1,0 +1,36 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "manhwa",
+      "runtimeExecutable": "uv",
+      "runtimeArgs": [
+        "run",
+        "--project",
+        "backend",
+        "--directory",
+        "backend",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000"
+      ],
+      "port": 8000
+    },
+    {
+      "name": "comfyui",
+      "runtimeExecutable": "/home/jr/ComfyUI/.venv/bin/python",
+      "runtimeArgs": [
+        "/home/jr/ComfyUI/main.py",
+        
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        "8188"
+      ],
+      "port": 8188
+    }
+  ]
+}

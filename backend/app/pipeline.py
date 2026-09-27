@@ -1,0 +1,1045 @@
+"""Chapter steps. Each step is idempotent and does one unit of work."""
+
+import copy
+import json
+import logging
+import re
+import shutil
+from datetime import UTC, datetime
+
+from PIL import Image, ImageOps
+from sqlmodel import Session, select
+
+from . import bible as bible_mod
+from . import claude_cli, comfy, config, lettering, llm, scraper, schemas, settings, sheets, themes, versions
+from .models import Chapter, ChapterStatus, Series
+
+log = logging.getLogger(__name__)
+
+
+def _touch(session: Session, obj) -> None:
+    if isinstance(obj, Chapter):
+        obj.updated_at = datetime.now(UTC)
+    session.add(obj)
+    session.commit()
+    session.refresh(obj)
+
+
+def get_chapter(session: Session, series_id: int, number: int) -> Chapter | None:
+    return session.exec(
+        select(Chapter).where(Chapter.series_id == series_id, Chapter.number == number)
+    ).first()
+
+
+# ---- fetching ---------------------------------------------------------------------
+
+def _unique_title(session: Session, title: str) -> str:
+    """The same novel can be added again (e.g. to try another style); number the copies."""
+    taken = set(session.exec(select(Series.title)).all())
+    n, candidate = 1, title
+    while candidate in taken:
+        n += 1
+        candidate = f"{title} ({n})"
+    return candidate
+
+
+async def create_series(session: Session, url: str, description: str = "", theme: str = themes.DEFAULT) -> Series:
+    """`url` is either a chapter (usually chapter 1) or the novel's info page."""
+    page = await scraper.fetch(url)
+    if page.first_chapter_url:
+        description = description or page.description
+        url = page.first_chapter_url
+        page = await scraper.fetch(url)
+    if not description and page.novel_url:
+        try:
+            description = await scraper.fetch_description(page.novel_url)
+        except Exception as e:  # the blurb is optional; the bible still works from chapters
+            log.warning("no description from %s: %s", page.novel_url, e)
+    series = Series(title=_unique_title(session, page.novel_title or page.title), start_url=url,
+                    description=description, theme=theme if theme in themes.THEMES else themes.DEFAULT)
+    _touch(session, series)
+    # SQLite reuses ids of deleted series; don't inherit their leftover images.
+    shutil.rmtree(config.series_dir(series.id), ignore_errors=True)
+    ch = Chapter(
+        series_id=series.id, number=1, url=url, title=page.title,
+        text=page.text, next_url=page.next_url, status=ChapterStatus.fetched,
+    )
+    _touch(session, ch)
+    return series
+
+
+def ensure_next_stub(session: Session, ch: Chapter) -> Chapter | None:
+    """Create the pending row for the following chapter if we know its URL."""
+    nxt = get_chapter(session, ch.series_id, ch.number + 1)
+    if nxt or not ch.next_url:
+        return nxt
+    nxt = Chapter(series_id=ch.series_id, number=ch.number + 1, url=ch.next_url)
+    _touch(session, nxt)
+    return nxt
+
+
+async def fetch(session: Session, ch: Chapter) -> None:
+    page = await scraper.fetch(ch.url)
+    if not page.text:
+        raise RuntimeError(f"no chapter text found at {ch.url}")
+    ch.title, ch.text, ch.next_url = page.title, page.text, page.next_url
+    ch.status = ChapterStatus.fetched
+    _touch(session, ch)
+
+
+# ---- Claude: bible + scripts --------------------------------------------------------
+
+def _compact_script(script: dict) -> str:
+    """Script without drawing details: enough for story continuity, far fewer tokens."""
+    lines = [f"Summary: {script.get('summary', '')}"]
+    for i, p in enumerate(script.get("panels", []), 1):
+        cast = ", ".join(f"{m['look']}({m['position']})" for m in p.get("cast", []))
+        lines.append(f"{i}. [{p.get('shot')} @ {p.get('location')}] {cast} :: {p.get('action')}")
+        for b in p.get("bubbles", []):
+            who = "+".join(b.get("speakers") or []) or b["type"]
+            lines.append(f"   {who} ({b['type']}): {b['text']}")
+    return "\n".join(lines)
+
+
+def _chapter_block(ch: Chapter, prefer_script: bool) -> str:
+    head = f"### Chapter {ch.number}: {ch.title}"
+    if prefer_script and ch.script:
+        return f"{head} (script)\n{_compact_script(ch.script)}"
+    return f"{head} (novel text)\n{ch.text}"
+
+
+def context_chapters(session: Session, series_id: int, number: int) -> tuple[list[Chapter], list[Chapter]]:
+    rows = session.exec(
+        select(Chapter).where(
+            Chapter.series_id == series_id,
+            Chapter.number >= number - settings.get("context_chapters"),
+            Chapter.number <= number + settings.get("next_context_chapters"),
+            Chapter.number != number,
+        ).order_by(Chapter.number)
+    ).all()
+    usable = [c for c in rows if c.text or c.script]
+    return [c for c in usable if c.number < number], [c for c in usable if c.number > number]
+
+
+def next_context_ready(session: Session, ch: Chapter) -> bool:
+    """True when every following context chapter that exists has been fetched."""
+    for k in range(1, settings.get("next_context_chapters") + 1):
+        nxt = get_chapter(session, ch.series_id, ch.number + k)
+        if nxt is None:
+            prev = get_chapter(session, ch.series_id, ch.number + k - 1)
+            return prev is not None and prev.status != ChapterStatus.pending and not prev.next_url
+        if nxt.status == ChapterStatus.pending:
+            return False
+    return True
+
+
+def bible_chapters(session: Session, series_id: int) -> list[Chapter]:
+    return list(session.exec(
+        select(Chapter).where(Chapter.series_id == series_id, Chapter.number <= settings.get("bible_chapters"))
+        .order_by(Chapter.number)
+    ).all())
+
+
+def bible_context_ready(session: Session, series_id: int) -> bool:
+    """True when the first bible_chapters chapters are fetched (or the novel is shorter)."""
+    chapters = bible_chapters(session, series_id)
+    if any(c.status == ChapterStatus.pending for c in chapters):
+        return False
+    return len(chapters) == settings.get("bible_chapters") or bool(chapters) and not chapters[-1].next_url
+
+
+def bible_notes_path(series_id: int):
+    return config.series_dir(series_id) / "bible_notes.md"
+
+
+async def _chapter_notes(series: Series, chapters: list[Chapter], progress) -> str:
+    """Condense each chapter to visual notes, so a small local model never reads them all at once.
+
+    The notes are also saved next to the series' images, to check what the bible was built from.
+    """
+    blocks = []
+    for c in chapters:
+        progress(f"series bible: notes on ch{c.number}/{len(chapters)}")
+        notes = await llm.ask_json(claude_cli.load_prompt("bible_notes.md"),
+                                   f"Novel: {series.title}\n\n{_chapter_block(c, False)}",
+                                   schemas.CHAPTER_NOTES, temperature=llm.FACTUAL)
+        blocks.append(f"### Chapter {c.number}: {c.title} (notes)\n{json.dumps(notes, ensure_ascii=False)}")
+    progress("series bible: designing from notes")
+    opening = "\n\n".join(blocks)
+    path = bible_notes_path(series.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(opening + "\n")
+    return opening
+
+
+async def build_bible(session: Session, series: Series, progress=lambda what: None) -> None:
+    chapters = bible_chapters(session, series.id)
+    ch = chapters[0]
+    system = claude_cli.load_prompt("bible.md") + themes.get(series.theme).bible
+    if settings.get("text_model").startswith(settings.OLLAMA_PREFIX):
+        opening = await _chapter_notes(series, chapters, progress)
+        system += ("\nInstead of the full chapter text you get notes taken from each chapter. "
+                   "Merge notes about the same person (names and aliases may vary between chapters). "
+                   "A trait noted in a later chapter applies from the character's first appearance, "
+                   "unless the notes say it changed.\n")
+    else:
+        opening = "\n\n".join(_chapter_block(c, False) for c in chapters)
+    blurb = f"## Description\n{series.description}\n\n" if series.description else ""
+    prompt = f"Novel: {series.title}\n\n{blurb}## Opening chapters\n\n{opening}"
+    bible = await llm.ask_json(system, prompt, schemas.BIBLE, temperature=llm.FACTUAL)
+    numbers = {c.number for c in chapters}
+    for c in bible.get("characters", []):
+        if c.get("first_chapter") not in numbers:
+            c["first_chapter"] = ch.number
+        for lk in c.get("looks", []):
+            lk["first_chapter"] = c["first_chapter"]
+            lk["based_on"] = None
+    bible_mod.slug_entries(bible)
+    for _, e in bible_mod.entries(bible).values():
+        if e.get("first_chapter") not in numbers:
+            e["first_chapter"] = ch.number
+    series.bible = bible_mod.slug_lightings(bible)
+    series.look_requests = None
+    series.entry_requests = list(bible_mod.entries(bible))  # every entry gets its picture
+    _touch(session, series)
+
+
+async def regenerate_look(session: Session, series: Series, look_id: str) -> None:
+    """Redesign one look from the chapter where it was first described (or added by a script)."""
+    known = bible_mod.looks(series.bible)
+    if look_id in known:
+        char, look = known[look_id]
+        n = look.get("first_chapter") or char.get("first_chapter") or 1
+        ch = get_chapter(session, series.id, n)
+        if ch is None or not ch.text:
+            raise RuntimeError(f"chapter {n}, where {look_id} is first described, has no text")
+        parts = [
+            "## Series bible\n```json\n" + json.dumps(series.bible, ensure_ascii=False) + "\n```",
+            f"## Character\n{char['name']} ({char['id']}), {char.get('gender', '')}, {char.get('age', '')}",
+            "## Look to redesign\n" + json.dumps(look, ensure_ascii=False),
+        ]
+        if base := known.get(look.get("based_on") or ""):
+            parts.append("## Based on this earlier look\n" + json.dumps(base[1], ensure_ascii=False))
+        parts.append(f"## Chapter {ch.number}: {ch.title} (where this look is first described)\n\n{ch.text}")
+        # Later chapters often describe traits the first one left out (hair color, age).
+        later = session.exec(select(Chapter).where(
+            Chapter.series_id == series.id, Chapter.number > n,
+            Chapter.number <= n + settings.get("next_context_chapters"),
+        ).order_by(Chapter.number)).all()
+        parts += [f"## Chapter {c.number}: {c.title} (later chapter)\n\n{c.text}" for c in later if c.text]
+        result = await llm.ask_json(claude_cli.load_prompt("look.md"), "\n\n".join(parts), schemas.LOOK_REDESIGN,
+                                    temperature=llm.FACTUAL)
+    session.refresh(series)  # the queue may have grown (or the bible changed) during the call
+    bible = copy.deepcopy(series.bible)
+    if look_id in known and (target := bible_mod.looks(bible).get(look_id)):
+        target[1].update({k: result[k] for k in schemas.LOOK_REDESIGN["required"]})
+        series.bible_history = versions.record(series.bible_history, series.bible, bible)
+        series.bible = bible
+        for ref in ref_paths(series.id, look_id):
+            versions.archive(ref)
+        if look_id not in (series.ref_requests or []):
+            series.ref_requests = [*(series.ref_requests or []), look_id]  # draw the new look right away
+    series.look_requests = [lid for lid in series.look_requests or [] if lid != look_id]
+    _touch(session, series)
+
+
+def _script_prompt(series: Series) -> str:
+    return claude_cli.load_prompt("script.md") + themes.get(series.theme).script
+
+
+def _ollama_context(chapters: list[Chapter], previous: bool) -> str:
+    chosen = chapters[-2:] if previous else chapters[:2]
+    blocks = []
+    for chapter in chosen:
+        if previous and chapter.script:
+            excerpt = chapter.script.get("summary", "")[:1000]
+        else:
+            text = chapter.text or ""
+            excerpt = text[-1000:] if previous else text[:1000]
+        blocks.append(f"Chapter {chapter.number}: {chapter.title}\n{excerpt}")
+    return "\n\n".join(blocks) or "(none)"
+
+
+def _ollama_segments(text: str) -> list[str]:
+    words = list(re.finditer(r"\S+", text))
+    if not words:
+        raise ValueError("cannot write a script without chapter text")
+    size = max(1, (len(words) + 3) // 4)
+    segments = []
+    for index in range(4):
+        start = min(index * size, len(words) - 1)
+        end = min((index + 1) * size, len(words)) - 1
+        segments.append(text[words[start].start():words[end].end()] if end >= start else text)
+    return segments
+
+
+async def _ollama_script(series: Series, ch: Chapter, before: list[Chapter], after: list[Chapter]) -> dict:
+    if not ch.text:
+        raise ValueError("cannot write a script without chapter text")
+    bible = json.dumps(series.bible, ensure_ascii=False)
+    prompt = (
+        f"## Series bible\n{bible}\n\n"
+        f"## Previous chapters (continuity)\n{_ollama_context(before, True)}\n\n"
+        f"## Following chapters (foreshadowing only)\n{_ollama_context(after, False)}\n\n"
+        f"## TARGET: Chapter {ch.number}: {ch.title}\n{ch.text}"
+    )
+    plan = await llm.ask_json(
+        _script_prompt(series)
+        + "\nPlan the entire target chapter as exactly four ordered beats, one per quarter of the text. "
+          "Decide all bible updates and scenes now; "
+          "the panels will be drawn in four separate batches.",
+        prompt, schemas.SCRIPT_PLAN,
+    )
+    beats = plan.pop("beats")
+    if len(beats) != 4:
+        raise ValueError(f"Ollama returned {len(beats)} beats instead of four")
+    segments = _ollama_segments(ch.text)
+    panels = []
+    for index, (beat, excerpt) in enumerate(zip(beats, segments, strict=True), 1):
+        previous_actions = [panel["action"] for panel in panels[-2:]]
+        batch = await llm.ask_json(
+            _script_prompt(series)
+            + "\nThis is ONE of four panel batches. Write 5-10 panels for only the specified part "
+              "of the chapter, in order. Do not repeat events from earlier batches, and do not pad "
+              "with events or dialogue the excerpt doesn't have.",
+            f"## Series bible\n{bible}\n\n"
+            f"## Chapter summary\n{plan['summary']}\n\n"
+            f"## New characters, looks and locations\n{json.dumps(plan['bible_update'], ensure_ascii=False)}\n\n"
+            f"## Scenes (every panel names one of these)\n{json.dumps(plan.get('scenes', []), ensure_ascii=False)}\n\n"
+            f"## Ordered beats\n{json.dumps(beats, ensure_ascii=False)}\n\n"
+            f"## Batch {index}/4: {beat}\nAdapt ONLY this excerpt:\n{excerpt}\n\n"
+            f"## Last panels of previous batch\n{json.dumps(previous_actions, ensure_ascii=False)}",
+            schemas.PANEL_BATCH,
+        )
+        if not 5 <= len(batch["panels"]) <= 10:
+            raise ValueError(f"Ollama returned {len(batch['panels'])} panels for batch {index}; expected 5-10")
+        panels.extend(batch["panels"])
+    return {**plan, "panels": panels}
+
+
+async def script(session: Session, series: Series, ch: Chapter) -> None:
+    before, after = context_chapters(session, series.id, ch.number)
+    if settings.get("text_model").startswith(settings.OLLAMA_PREFIX):
+        result = await _ollama_script(series, ch, before, after)
+    else:
+        parts = [
+            "## Series bible\n```json\n" + json.dumps(series.bible, ensure_ascii=False) + "\n```",
+            "## Previous chapters (for continuity)\n\n" + ("\n\n".join(_chapter_block(c, True) for c in before) or "(none)"),
+            "## Following chapters (for foreshadowing only, do not adapt)\n\n"
+            + ("\n\n".join(_chapter_block(c, True) for c in after) or "(none)"),
+            f"## TARGET: Chapter {ch.number}: {ch.title}\n\n{ch.text}",
+        ]
+        result = await llm.ask_json(_script_prompt(series), "\n\n".join(parts), schemas.SCRIPT)
+    update = result.pop("bible_update", None)
+    before = bible_mod.entries(series.bible)
+    series.bible = bible_mod.apply_scenes(bible_mod.apply_update(series.bible, update, ch.number),
+                                          result.get("scenes") or [])
+    new_entries = [eid for eid in bible_mod.entries(series.bible) if eid not in before]
+    series.entry_requests = [*(series.entry_requests or []), *new_entries]
+    _touch(session, series)
+    result["panels"] = bible_mod.normalize_panels(series.bible, result["panels"])
+    bible_mod.normalize_scenes(result)
+    result["bible_update"] = update  # kept for the UI / debugging
+    ch.script = result
+    ch.status = ChapterStatus.scripted
+    _touch(session, ch)
+
+
+# ---- GPU: character references --------------------------------------------------------
+
+REF_NEGATIVE = ("multiple boys, multiple girls, sketch, lineart, monochrome, greyscale, text, watermark, "
+                "signature, cropped, out of frame, holding, holding weapon, holding sword, weapon, object in hand, "
+                "dutch angle, from below, from above, sitting, action pose, fighting, effects, "
+                "gradient background, grey background, colored background, detailed background, scenery, "
+                "pattern, ornament, border, frame, stained glass, dark background, extra person, crowd, "
+                "english text, korean text, chinese text, character name, title")
+# One sheet per look and kind; OpenPose fixes where each view is, the same for every character.
+FACE_FRAMING = ("multiple views, reference sheet, portrait, upper body, straight-on, profile, from side, "
+                "neutral expression, closed mouth, simple background, white background")
+BODY_FRAMING = ("multiple views, reference sheet, full body, standing, straight-on, from side, "
+                "from behind, arms at sides, empty hands, shoes, simple background, white background")
+OPENPOSE_STRENGTH, OPENPOSE_END = 1.0, 0.9
+# How much of the enlarged body-sheet heads the face sheet repaints, per view: enough for a
+# detailed face, little enough to keep hair, outfit and colors. The three-quarter view starts
+# from the front head and needs more to turn.
+FACE_DENOISE = (0.65, 0.85, 0.65)
+# Extra tags some checkpoints are trained with (matched against the checkpoint file name).
+MODEL_TAGS = {
+    "noobai": ("newest, safe", "nsfw, old, early, furry, anthro, mammal"),
+}
+# Outfit tags for things that end up in the hands (a sword "at the waist" is usually drawn held).
+_HELD_ITEM = re.compile(
+    r"\b(?:sword|blade|dagger|knife|katana|rapier|axe|spear|lance|arrow|staff|wand|shield|weapon|"
+    r"gun|bottle|vial|flask|potion|book|tome|scroll|cup|goblet|lantern|torch|basket)s?\b", re.I)
+
+
+# Hair colors in words the image model doesn't know, and its tag for them. "Golden hair" is drawn
+# black unless something else in the prompt happens to say gold.
+_HAIR_WORDS = [(re.compile(r"\b(?:[a-z]+ )?gold(?:en)? hair\b", re.I), "blonde hair"),
+               (re.compile(r"\b(?:fair|flaxen|straw[- ]colored) hair\b", re.I), "light blonde hair")]
+
+
+def appearance(tags: str) -> str:
+    for pattern, tag in _HAIR_WORDS:
+        tags = pattern.sub(tag, tags)
+    return tags
+
+
+def worn_only(tags: str) -> str:
+    """Drop outfit tags for weapons and other items a character could hold."""
+    return ", ".join(t for t in _split(tags) if not _HELD_ITEM.search(t))
+
+
+_PERSON_DETAIL = re.compile(r"\b(?:eyes?|face|hair|hands?|fingers|skin)\b", re.I)
+
+
+def without_person_detail(tags: str) -> str:
+    """Style tags without those about people ("detailed eyes"): in a picture without people they give
+    things eyes and faces, and a fruit becomes a creature."""
+    return ", ".join(t for t in _split(tags) if not _PERSON_DETAIL.search(t))
+
+
+def plain_era(world: str) -> str:
+    """Setting tags for an object: no "fantasy" (it makes every object ornate and strange) and no clothes."""
+    return ", ".join(t for t in _split(world) if not re.search(r"\b(?:fantasy|clothes|clothing)\b", t, re.I))
+
+
+def unasked(tags: str, positive: str) -> str:
+    """The tags the positive prompt doesn't ask for, to use as negatives."""
+    return ", ".join(t for t in _split(tags) if not re.search(rf"\b{re.escape(t)}\b", positive, re.I))
+
+
+def setting(style: dict, location: dict | None = None) -> tuple[str, str]:
+    """(positive, negative) tags that keep images in the series' world, unless the place is from another."""
+    if location and location.get("other_setting"):
+        return "", ""
+    return style.get("setting_tags", ""), style.get("setting_negative", "")
+
+
+def _join(*parts: str) -> str:
+    return ", ".join(p.strip(" ,") for p in parts if p and p.strip(" ,"))
+
+
+def model_tags() -> tuple[str, str]:
+    """(positive, negative) tags the current image model expects."""
+    name = settings.get("image_model").lower()
+    return next((tags for key, tags in MODEL_TAGS.items() if key in name), ("", ""))
+
+
+async def _openpose(sheet: sheets.Sheet) -> comfy.Control | None:
+    """The sheet's pose guide, or None (prompt-only layout) when the ControlNet isn't installed."""
+    if config.COMFY_OPENPOSE not in await comfy.models("controlnet"):
+        log.warning("OpenPose ControlNet %s not installed; sheet layout is not fixed", config.COMFY_OPENPOSE)
+        return None
+    pose = sheets.draw_pose(sheet, config.DATA_DIR / "poses")
+    return comfy.Control(pose, config.COMFY_OPENPOSE, OPENPOSE_STRENGTH, OPENPOSE_END)
+
+
+def ref_paths(series_id: int, look_id: str):
+    d = config.look_dir(series_id, look_id)
+    return d / "face.png", d / "body.png"
+
+
+def looks_needed(series: Series, chapters: list[Chapter]) -> list[str]:
+    """Look ids used by these chapters' panels (in first-use order), plus bases they derive from."""
+    known = bible_mod.looks(series.bible or {})
+    out: list[str] = []
+
+    def add(lid: str):
+        if lid in out or lid not in known:
+            return
+        base = known[lid][1].get("based_on")
+        if base:
+            add(base)
+        out.append(lid)
+
+    for ch in chapters:
+        for p in (ch.script or {}).get("panels", []):
+            for m in p.get("cast", []):
+                add(m["look"])
+    return out
+
+
+async def draw_next_reference(series: Series, look_ids: list[str], use_refs: bool = True) -> bool:
+    """Draw one missing character sheet (body first, then the face from it). False if none missing."""
+    known = bible_mod.looks(series.bible)
+    style = series.bible.get("style", {})
+    world, world_negative = setting(style)
+    model_positive, model_negative = model_tags()
+    negative = _join(style.get("negative", ""), model_negative, world_negative, REF_NEGATIVE)
+    for lid in look_ids:
+        char, look = known[lid]
+        # The race, faction and items the look shows are drawn first; the look is built from them.
+        if await draw_next_entry(series, look.get("entries") or []):
+            return True
+        face, body = ref_paths(series.id, lid)
+        # Sex tags up front: the sheet tags ("multiple views") otherwise pull toward girls.
+        sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(
+            _person(look.get("appearance_tags", ""), char.get("gender", "")) or "", "")
+        prefix = _join(style.get("positive_prefix", ""), model_positive, sex, world)
+        # The outfit (worn items only) keeps the collar and era right in the portraits too.
+        person = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")),
+                       worn_entry_tags(series.bible, look.get("entries") or []))
+        look_negative = _join(negative, sex_negative([_person(look.get("appearance_tags", ""), char.get("gender", ""))],
+                                                     person))
+        if not body.exists():
+            refs = []
+            for eid in look_entries(series.bible, look.get("entries") or []):
+                # A race's figure sheet has the same layout: a light hint of its build. Not a faction's:
+                # its colors would override the look's own outfit.
+                category = bible_mod.entries(series.bible)[eid][0]
+                if use_refs and category == "races" and (fig := entry_path(series.id, category, eid)).exists():
+                    refs.append(comfy.Ref([fig], face=False, weight=FIGURE_WEIGHT, end_at=0.5))
+            base = look.get("based_on")
+            if use_refs and base in known and (base_face := ref_paths(series.id, base)[0]).exists():
+                # A later look of the same person: keep the face of the look it is based on.
+                refs = [comfy.Ref([sheets.views(base_face, sheets.FACE)["front"]], face=True, weight=0.35, start_at=0.3)]
+            log.info("draw body sheet %s", lid)
+            await comfy.render(comfy.Job(
+                positive=_join(prefix, BODY_FRAMING, person), negative=look_negative,
+                width=sheets.BODY.width, height=sheets.BODY.height, seed=versions.seed(body, lid), refs=refs,
+                sampling=comfy.QUALITY_SAMPLING, control=await _openpose(sheets.BODY),
+                canvas_mask=sheets.draw_mask(sheets.BODY, config.DATA_DIR / "poses"),
+            ), body)
+            return True
+        if not face.exists():
+            log.info("draw face sheet %s", lid)
+            job = comfy.Job(
+                positive=_join(prefix, FACE_FRAMING, person), negative=look_negative,
+                width=sheets.FACE.width, height=sheets.FACE.height, seed=versions.seed(face, lid),
+                sampling=comfy.QUALITY_SAMPLING, control=await _openpose(sheets.FACE),
+            )
+            if sheets.is_sheet(body, sheets.BODY):
+                # Repaint the body sheet's heads, enlarged, so face and body are the same person.
+                job.init_image = sheets.face_init(body, face.parent / "views" / "init_face.png")
+                job.denoise = max(FACE_DENOISE)
+                job.denoise_mask = sheets.draw_strengths(
+                    sheets.FACE, tuple(d / job.denoise for d in FACE_DENOISE), config.DATA_DIR / "poses")
+            else:  # a body drawn before sheets existed
+                job.canvas_mask = sheets.draw_mask(sheets.FACE, config.DATA_DIR / "poses")
+            await comfy.render(job, face)
+            return True
+    return False
+
+
+# ---- GPU: location sheets ---------------------------------------------------------------
+# Each location is drawn once per lighting, empty, as a wide establishing shot. Panels in that
+# place and light take their background from it (see panel_job), so the place stays the same.
+
+SET_SIZE = (1216, 832)
+# Weight of the location sheet as a panel's background reference, per shot.
+# Kept low: on anime checkpoints the (photo-trained) plus adapter washes a panel out in pastel at
+# ~0.4 and above, and together with the character references breaks the image entirely.
+SET_WEIGHT = {"establishing": 0.2, "wide": 0.15, "medium": 0.15, "over-the-shoulder": 0.12, "action": 0.12,
+              "close-up": 0.1, "extreme close-up": 0.0}
+# Wide shots repaint the location sheet: less when empty, more when people must fit in.
+SET_DENOISE, SET_DENOISE_WITH_PEOPLE = 0.6, 0.7  # the wide panel size, so wide panels can start from it directly
+SET_FRAMING = "scenery, no humans, establishing shot, wide shot, eye level, detailed background"
+SET_NEGATIVE = "1girl, 1boy, people, person, crowd, character, text, watermark, signature, speech bubble"
+
+
+def set_path(series_id: int, key: str):
+    location_id, lighting_id = key.split("/")
+    return config.series_dir(series_id) / "locations" / bible_mod._slug(location_id) / f"{lighting_id}.png"
+
+
+def sets_needed(series: Series, chapters: list[Chapter]) -> list[str]:
+    """Set keys (location/lighting) these chapters' panels are drawn in, in first-use order."""
+    known = bible_mod.sets(series.bible or {})
+    out: list[str] = []
+    for ch in chapters:
+        script = ch.script or {}
+        for p in script.get("panels", []):
+            loc, lighting = bible_mod.panel_place(series.bible, script, p)
+            key = loc and lighting and bible_mod.set_key(loc["id"], lighting["id"])
+            if key in known and key not in out:
+                out.append(key)
+    return out
+
+
+async def draw_next_set(series: Series, keys: list[str]) -> bool:
+    """Draw one missing location sheet. False if none missing."""
+    known = bible_mod.sets(series.bible)
+    style = series.bible.get("style", {})
+    model_positive, model_negative = model_tags()
+    for key in keys:
+        path = set_path(series.id, key)
+        if path.exists() or key not in known:
+            continue
+        loc, lighting = known[key]
+        things = place_entries(series.bible, loc.get("entries") or [])
+        if await draw_next_entry(series, things):
+            return True
+        world, world_negative = setting(style, loc)
+        theme = themes.get(series.theme)
+        log.info("draw location sheet %s", key)
+        await comfy.render(comfy.Job(
+            positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
+                           world, SET_FRAMING,
+                           loc.get("tags", ""), entry_tags(series.bible, things), lighting.get("tags", "")),
+            negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE),
+            width=SET_SIZE[0], height=SET_SIZE[1], seed=versions.seed(path, f"{series.id}:{key}"),
+            sampling=comfy.QUALITY_SAMPLING,
+        ), path)
+        return True
+    return False
+
+
+def set_start(plate, width: int, height: int):
+    """The location sheet cropped and scaled to a panel's size, as the panel's starting image."""
+    out = plate.parent / "views" / f"{plate.stem}_{width}x{height}_{plate.stat().st_mtime_ns}.png"
+    if not out.exists():
+        out.parent.mkdir(exist_ok=True)
+        for old in out.parent.glob(f"{plate.stem}_{width}x{height}_*.png"):
+            old.unlink()
+        with Image.open(plate) as im:
+            ImageOps.fit(im.convert("RGB"), (width, height), Image.Resampling.LANCZOS).save(out)
+    return out
+
+
+# ---- GPU: entry pictures ------------------------------------------------------------------
+# Bible entries (item, ability, faction, race, monster, ...) get a picture, drawn from the smallest
+# pieces up: an entry's parts before the entry, entries before the looks, locations and panels that
+# show them. Each picture's prompt carries the tags of its parts. An ability or other entry without
+# a look of its own (a sword style, a breathing method) gets none: see bible_mod.has_picture.
+
+ENTRY_SHEET = {"items": "object", "materials": "object", "monsters": "creature", "animals": "creature",
+               "races": "figure", "factions": "figure", "abilities": "in_use", "others": "single"}
+# One object, painted inside a box (sheets.OBJECT_COMPACT) or a band a long weapon fits: views of
+# an object look alike, and on a plain background the model lays out rows of variations anyway.
+OBJECT_FRAMING = "no humans, still life, object focus, simple background"
+OBJECT_NEGATIVE = ("multiple views, reference sheet, multiple objects, variations, collection, animal, creature, "
+                   "monster, eyes, face, tentacles")
+_LONG_OBJECT = re.compile(r"\b(?:\w*swords?|spears?|lances?|halberds?|pikes?|polearms?|staffs?|staves|scythes?|"
+                          r"bows?|scepters?|rods?)\b", re.I)
+# What the image model adds to any object of a fantasy world; left out when the tags ask for it,
+# so a sword the text just calls a sword is the common one of its era.
+FANCY_NEGATIVE = ("ornate, fantasy weapon, jagged blade, spikes, glowing, magic, gem, jewel, gold trim, filigree, "
+                  "runes")
+CREATURE_FRAMING = ("no humans, multiple views, reference sheet, full body, from front, from side, from behind, "
+                    "simple background, white background")
+# An ability is drawn in use, like a faction on a member: its owner (or anyone) with its effect.
+ABILITY_FRAMING = "solo, upper body, simple background, dark background"
+EFFECT_WEIGHT = 1.2  # more pulls the person toward a girl
+ABILITY_NEGATIVE = ("multiple views, reference sheet, multiple boys, multiple girls, text, watermark, signature, "
+                    "speech bubble")
+# A system window, seal or mark on its own, one of it (in the middle box, like an object). No setting
+# tags: "medieval clothes" dresses a hologram of a body as a robed warrior.
+OTHER_FRAMING = "no humans, simple background"
+OTHER_NEGATIVE = "multiple views, multiple figures, female, breasts, armor, clothes, robe, ornate, weapon"
+# An overlay glows on a plain background, which the letterer takes out (lettering.overlay_cutout).
+OVERLAY_FRAMING = "no humans, glowing, simple background"
+OVERLAY_NEGATIVE = "white background, gradient background, floor, shadow"
+ENTRY_NEGATIVE = ("1girl, 1boy, people, person, hands, holding, text, watermark, signature, speech bubble, "
+                  "detailed background, scenery")
+FIGURE_WEIGHT = 0.2  # a race's or faction's figure sheet as a hint for a character's body sheet
+
+
+def entry_path(series_id: int, category: str, entry_id: str):
+    return config.series_dir(series_id) / "entries" / category / f"{bible_mod._slug(entry_id)}.png"
+
+
+def entry_tags(bible: dict, ids: list[str]) -> str:
+    """Tags of these entries and all their parts, parts first, each tag once."""
+    known = bible_mod.entries(bible)
+    tags = [t for eid in bible_mod.smallest_first(bible, ids) for t in _split(known[eid][1].get("tags", ""))]
+    return ", ".join(dict.fromkeys(tags))
+
+
+def look_entries(bible: dict, ids: list[str]) -> list[str]:
+    """The entries a person is drawn with: their race and worn items. An item that would end up in
+    the hands is left out with its parts (it comes from the pose instead). A faction only brings its
+    race: its colors and uniform would override the look's own outfit, which already says what the
+    person wears."""
+    known = bible_mod.entries(bible)
+    out = []
+    for eid in ids:
+        if eid not in known:
+            continue
+        if known[eid][0] == "factions":
+            out += [pid for pid in bible_mod.smallest_first(bible, [eid]) if known[pid][0] == "races"]
+        elif not _HELD_ITEM.search(known[eid][1].get("tags", "")):
+            out.append(eid)
+    return list(dict.fromkeys(out))
+
+
+def worn_entry_tags(bible: dict, ids: list[str]) -> str:
+    return entry_tags(bible, look_entries(bible, ids))
+
+
+def place_entries(bible: dict, ids: list[str]) -> list[str]:
+    """The entries of a location that belong in a picture of the place: things, not people. A
+    faction or race listed there would put its members (hooded figures, masks) into the empty
+    location sheet and onto everyone in its panels."""
+    known = bible_mod.entries(bible)
+    return [eid for eid in ids if eid in known and ENTRY_SHEET.get(known[eid][0]) != "figure"]
+
+
+def entries_needed(series: Series, chapters: list[Chapter]) -> list[str]:
+    """Entry ids shown by these chapters' panels, by their cast's looks, or in their locations."""
+    bible = series.bible or {}
+    looks = bible_mod.looks(bible)
+    out: list[str] = []
+    for ch in chapters:
+        script = ch.script or {}
+        for p in script.get("panels", []):
+            out += p.get("entries") or []
+            out += [c["entry"] for c in p.get("creatures") or []]
+            for m in p.get("cast", []):
+                out += (looks.get(m["look"], ({}, {}))[1]).get("entries") or []
+            loc, _ = bible_mod.panel_place(bible, script, p)
+            out += place_entries(bible, (loc or {}).get("entries") or [])
+    return list(dict.fromkeys(out))
+
+
+def ability_user(bible: dict, entry: dict) -> tuple[str, str | None]:
+    """Who an ability's picture shows using it: (tags, look id) of its owner as they look now, or
+    ("", None) for anyone."""
+    owner = next((c for c in bible.get("characters", []) if c["id"] == entry.get("owner")), None)
+    if owner is None:
+        return "", None
+    look = bible_mod.latest_look(owner)
+    sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(
+        _person(look.get("appearance_tags", ""), owner.get("gender", "")) or "", "")
+    return _join(sex, appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", ""))), look["id"]
+
+
+async def draw_next_entry(series: Series, ids: list[str]) -> bool:
+    """Draw one missing entry picture, parts first. False if none missing."""
+    bible = series.bible
+    known = bible_mod.entries(bible)
+    style = bible.get("style", {})
+    model_positive, model_negative = model_tags()
+    world, world_negative = setting(style)
+    for eid in bible_mod.smallest_first(bible, ids):
+        category, e = known[eid]
+        path = entry_path(series.id, category, eid)
+        if path.exists() or not bible_mod.has_picture(category, e):
+            continue
+        kind = ENTRY_SHEET.get(category, "single")
+        # The entry's own tags last: parts set up what it is made of, it says what it is.
+        tags = _join(entry_tags(bible, e.get("parts") or []), e.get("tags", ""))
+        prefix = _join(style.get("positive_prefix", ""), model_positive, world)
+        negative = _join(style.get("negative", ""), model_negative, world_negative)
+        if kind == "figure":
+            sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(_person(tags) or "", "")
+            job = comfy.Job(
+                positive=_join(prefix, sex, BODY_FRAMING, worn_only(tags)), negative=_join(negative, REF_NEGATIVE),
+                width=sheets.BODY.width, height=sheets.BODY.height, control=await _openpose(sheets.BODY),
+                canvas_mask=sheets.draw_mask(sheets.BODY, config.DATA_DIR / "poses"),
+            )
+        elif kind == "object":
+            positive = _join(without_person_detail(style.get("positive_prefix", "")), model_positive,
+                             plain_era(world), OBJECT_FRAMING, tags)
+            box = sheets.OBJECT_LONG if _LONG_OBJECT.search(e.get("tags", "")) else sheets.OBJECT_COMPACT
+            job = comfy.Job(
+                positive=positive,
+                negative=_join(negative, ENTRY_NEGATIVE, OBJECT_NEGATIVE, unasked(FANCY_NEGATIVE, positive)),
+                width=sheets.OBJECT_SIZE[0], height=sheets.OBJECT_SIZE[1],
+                canvas_mask=sheets.draw_box_mask(*sheets.OBJECT_SIZE, box, config.DATA_DIR / "poses"),
+            )
+        elif kind == "creature":
+            job = comfy.Job(
+                positive=_join(prefix, CREATURE_FRAMING, tags), negative=_join(negative, ENTRY_NEGATIVE),
+                width=sheets.OBJECT.width, height=sheets.OBJECT.height,
+                canvas_mask=sheets.draw_mask(sheets.OBJECT, config.DATA_DIR / "poses"),
+            )
+        elif kind == "in_use":
+            # Weighted, or the person takes over and the effect is barely there.
+            user, look_id = ability_user(bible, e)
+            positive = _join(prefix, ABILITY_FRAMING, f"({tags}:{EFFECT_WEIGHT})", user)
+            job = comfy.Job(
+                positive=positive,
+                negative=_join(negative, ABILITY_NEGATIVE, sex_negative([_person(user)] if user else [], positive)),
+                width=SET_SIZE[0], height=SET_SIZE[1],
+            )
+            if look_id and (face := ref_paths(series.id, look_id)[0]).exists():
+                # The owner's face sheet keeps them who they are; tags alone turn a slight boy into a girl.
+                views = sheets.views(face, sheets.FACE)
+                job.refs = [comfy.Ref([views["front"], views["three_quarter"]], face=True, weight=0.4)]
+        else:
+            overlay = bible_mod.is_overlay(category, e)
+            positive = _join(without_person_detail(style.get("positive_prefix", "")), model_positive,
+                             OVERLAY_FRAMING if overlay else OTHER_FRAMING, tags)
+            job = comfy.Job(
+                positive=positive,
+                negative=_join(style.get("negative", ""), model_negative, ENTRY_NEGATIVE,
+                               unasked(OTHER_NEGATIVE, positive), OVERLAY_NEGATIVE if overlay else ""),
+                width=sheets.OBJECT_SIZE[0], height=sheets.OBJECT_SIZE[1],
+                canvas_mask=sheets.draw_box_mask(*sheets.OBJECT_SIZE, sheets.OBJECT_COMPACT, config.DATA_DIR / "poses"),
+            )
+        job.seed = versions.seed(path, f"{series.id}:{category}:{eid}")
+        job.sampling = comfy.QUALITY_SAMPLING
+        log.info("draw %s picture %s", category, eid)
+        await comfy.render(job, path)
+        return True
+    return False
+
+
+# ---- GPU: panels ------------------------------------------------------------------------
+
+def panel_size(shot: str) -> tuple[int, int]:
+    if shot in ("establishing", "wide"):
+        return 1216, 832
+    return config.PANEL_W, config.PANEL_H
+
+
+# No (tag:weight) here: weighted negatives burn Illustrious panels into a yellow, scratchy mess.
+PANEL_NEGATIVE = ("text, speech bubble, watermark, signature, multiple views, reference sheet, character sheet, "
+                  "split screen, multiple panels, collage, comic, 4koma, panel border")
+# Style tags that mean a page of panels to the image model ("comic" is the danbooru tag for one);
+# a panel is a single picture.
+_PAGE_TAG = re.compile(r"\b(?:comic|webtoon|manga|koma|panels?)\b", re.I)
+
+
+def single_picture(tags: str) -> str:
+    return ", ".join(t for t in _split(tags) if not _PAGE_TAG.search(t))
+
+_COUNT_TAG = re.compile(r"\b(?:\d+|one|two|three|four)\s*(?:boy|girl)s?\b|\bmultiple (?:boys|girls)\b|\bsolo\b(?! focus)", re.I)
+
+
+def _person(tags: str, gender: str = "") -> str | None:
+    """"boy", "girl", or None when one person's sex can't be told from their tags or gender."""
+    if m := re.search(r"\b1(girl|boy)\b", tags):
+        return m.group(1)
+    for text in (gender, tags):
+        if re.search(r"\b(female|woman|girl)\b", text, re.I):
+            return "girl"
+        if re.search(r"\b(male|man|boy)\b", text, re.I):
+            return "boy"
+    return None
+
+
+def count_tags(people: list[str | None]) -> str:
+    """Danbooru people-count tags ("1girl, 2boys"), or "" when anyone's sex is unknown."""
+    if not people or None in people:
+        return ""
+    girls, boys = people.count("girl"), people.count("boy")
+    tags = [f"{n}{kind}{'s' if n > 1 else ''}" for n, kind in ((girls, "girl"), (boys, "boy")) if n]
+    return ", ".join(tags + (["solo"] if len(people) == 1 else []))
+
+
+def _split(tags: str) -> list[str]:
+    return [t.strip() for t in tags.split(",") if t.strip()]
+
+
+def _without_counts(tags: str) -> str:
+    return ", ".join(t for t in (_COUNT_TAG.sub("", t).strip() for t in _split(tags)) if t)
+
+
+_BACK = re.compile(r"\b(?:from behind|back view|facing away|back turned)\b", re.I)
+_SIDE = re.compile(r"\b(?:from side|profile|side view|looking to the side)\b", re.I)
+
+
+def view_angle(tags: str) -> str:
+    """Which sheet view ("front", "side", "back") fits a panel's pose and camera tags best."""
+    return "back" if _BACK.search(tags) else "side" if _SIDE.search(tags) else "front"
+
+
+_LEGWEAR = re.compile(r"\b(?:pants|trousers|breeches|hose|leggings|slacks)\b", re.I)
+
+
+def sex_negative(people: list[str | None], positive: str) -> str:
+    """Negative tags that keep boys boys, when everyone drawn is a boy.
+
+    Sheet framing, tunics and robes pull young men toward girls: long hair in profile, skirts, bare
+    thighs under "breeches". Nothing the positive prompt asks for is negated.
+    """
+    if not people or any(p != "boy" for p in people):
+        return ""
+    tags = ["1girl", "female", "breasts", "skirt", "miniskirt"]
+    if _LEGWEAR.search(positive):
+        tags += ["bare legs", "thighs"]
+    if len(people) == 1 and re.search(r"\bshort hair\b", positive, re.I):
+        tags.append("long hair")
+    return unasked(", ".join(tags), positive)
+
+
+# How many of a location's tags a panel gets, per shot (None: all). The closer the shot, the less
+# of the place is in view; its full list would put doors, benches and walls into every close-up.
+PLACE_TAGS = {"establishing": None, "wide": None, "medium": 3, "over-the-shoulder": 3, "action": 3,
+              "close-up": 0, "extreme close-up": 0}
+
+
+def place_tags(loc: dict, shot: str) -> str:
+    n = PLACE_TAGS.get(shot, 3)
+    tags = _split(loc.get("tags", ""))
+    return ", ".join(tags if n is None else tags[:n])
+
+
+def panel_people(panel: dict) -> list[dict]:
+    """Everyone drawn in a panel, cast first, then extras and creatures, each with a position; their
+    regions (masks) follow this order."""
+    return [*panel.get("cast", []), *(panel.get("extras") or []), *(panel.get("creatures") or [])]
+
+
+def panel_entries(bible: dict, panel: dict) -> list[str]:
+    """The panel's entries whose tags go into its prompt: not its creatures (they have their own
+    region) and not overlays (the letterer pastes their picture over the panel)."""
+    known = bible_mod.entries(bible)
+    creatures = {c["entry"] for c in panel.get("creatures") or []}
+    return [eid for eid in panel.get("entries") or []
+            if eid in known and eid not in creatures and not bible_mod.is_overlay(*known[eid])]
+
+
+def panel_overlays(series: Series, panel: dict) -> list:
+    """Pictures of the system windows and holograms a panel shows, to paste over it."""
+    known = bible_mod.entries(series.bible or {})
+    out = []
+    for eid in panel.get("entries") or []:
+        if eid in known and bible_mod.is_overlay(*known[eid]):
+            path = entry_path(series.id, known[eid][0], eid)
+            if path.exists():
+                out.append(path)
+    return out
+
+
+# A creature's sheet as its reference: a little stronger than a person's body sheet, as nothing else
+# (no face reference, no look) tells the model what it looks like.
+CREATURE_WEIGHT = 0.35
+
+
+# How much a person's region prompt weighs against the main prompt there. At 1.0 two-shots often
+# lose a person; lower, the main prompt keeps the composition and the region still sorts out who
+# has which hair and clothes.
+REGION_STRENGTH = 0.5
+
+
+def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
+    bible = series.bible
+    panel = ch.script["panels"][i]
+    known = bible_mod.looks(bible)
+    style = bible.get("style", {})
+    theme = themes.get(series.theme)
+    shot = panel.get("shot", "")
+    w, h = panel_size(shot)
+
+    cast = panel.get("cast", [])
+    extras = panel.get("extras") or []
+    creatures = panel.get("creatures") or []
+    known_entries = bible_mod.entries(bible)
+    masks = comfy.region_masks([m.get("position", "center") for m in panel_people(panel)], w, h,
+                               config.series_dir(series.id) / "masks")
+    # Counts come from who is actually drawn; the script's own count tags are often wrong.
+    people = [_person(known[m["look"]][1].get("appearance_tags", ""), known[m["look"]][0].get("gender", ""))
+              for m in cast] + [_person(e.get("tags", "")) for e in extras]
+    counts = count_tags(people)
+    if creatures:
+        # "solo" would drop the creature; without people it is a picture of the creature alone.
+        counts = ", ".join(t for t in _split(counts) if t != "solo") if people else "no humans"
+    art = panel.get("art_prompt", "")
+    if counts:
+        art = _without_counts(art)
+    # Drop art tags that repeat the style or a cast look; they only add weight to what is already there.
+    repeated = {t.lower() for t in _split(style.get("positive_prefix", ""))}
+    for m in cast:
+        look = known[m["look"]][1]
+        repeated |= {t.lower() for t in _split(f"{look.get('appearance_tags', '')}, {look.get('outfit_tags', '')}")}
+    art = ", ".join(t for t in _split(art) if t.lower() not in repeated)
+    loc, lighting = bible_mod.panel_place(bible, ch.script, panel)
+    world, world_negative = setting(style, loc)
+    model_positive, model_negative = model_tags()
+    prefix = _join(single_picture(style.get("positive_prefix", "")), model_positive, theme.positive, world)
+    backdrop = theme.backdrop.get(shot, "")
+    scene = [backdrop]
+    if loc:
+        scene.append(place_tags(loc, shot))
+        if shot in ("establishing", "wide"):
+            scene.append(entry_tags(bible, place_entries(bible, loc.get("entries") or [])))
+    if lighting:
+        scene.append(lighting.get("tags", ""))
+
+    persons = []  # each drawn person's tags, in panel_people order
+    refs = []
+    for m, mask in zip(cast, masks):
+        char, look = known[m["look"]]
+        # A held item comes from the pose; outfit items would be put in the hands of every panel.
+        tags = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")),
+                     worn_entry_tags(bible, look.get("entries") or []), m.get("pose", ""))
+        persons.append(tags)
+        face, body = ref_paths(series.id, m["look"])
+        angle = view_angle(f"{m.get('pose', '')}, {panel.get('art_prompt', '')}")
+        if face.exists():
+            views = sheets.views(face, sheets.FACE)
+            # Two angles average into a steadier identity than one.
+            pick = ["side", "three_quarter"] if angle == "side" else ["front", "three_quarter"]
+            refs.append(comfy.Ref(list(dict.fromkeys(views[v] for v in pick)), face=True, weight=0.4, mask=mask))
+        if body.exists():
+            view = sheets.views(body, sheets.BODY)[angle if angle in sheets.BODY.views else "front"]
+            refs.append(comfy.Ref([view], face=False, weight=0.25, end_at=0.5, mask=mask))
+    persons += [appearance(e.get("tags", "")) for e in extras]
+    for c, mask in zip(creatures, masks[len(cast) + len(extras):]):
+        category, entry = known_entries[c["entry"]]
+        persons.append(_join(entry_tags(bible, [c["entry"]]), c.get("pose", "")))
+        sheet = entry_path(series.id, category, c["entry"])
+        if sheet.exists():
+            angle = view_angle(f"{c.get('pose', '')}, {panel.get('art_prompt', '')}")
+            view = sheets.views(sheet, sheets.OBJECT)[angle if angle in sheets.OBJECT.views else "front"]
+            refs.append(comfy.Ref([view], face=False, weight=CREATURE_WEIGHT, end_at=0.5, mask=mask))
+
+    # Everyone is in the main prompt, which sets up the composition (regions alone lose a person
+    # from a two-shot). With more than one person, each also gets their own region, where their
+    # tags outweigh everyone else's, so hair, clothes and sex bleed far less.
+    parts = [prefix, counts, art]
+    for m, person in zip(panel_people(panel), persons):
+        side = "" if len(persons) == 1 else f"{m.get('position', 'center')} side, "
+        parts.append(f"({side}{_without_counts(person) if counts else person})")
+    regions = []
+    if len(persons) > 1:
+        for person, sex, mask in zip(persons, people + [None] * len(creatures), masks):
+            own = {"boy": "1boy", "girl": "1girl"}.get(sex or "", "")
+            regions.append(comfy.Region(_join(prefix, own, _without_counts(person) if sex else person,
+                                              *scene), mask, REGION_STRENGTH))
+    parts.append(entry_tags(bible, panel_entries(bible, panel)))
+    parts += scene
+    positive = _join(*parts)
+    job = comfy.Job(
+        positive=positive,
+        negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, PANEL_NEGATIVE,
+                       sex_negative(people, _join(positive, *persons))),
+        width=w, height=h,
+        seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
+        refs=refs, regions=regions,
+    )
+    plate = loc and lighting and set_path(series.id, bible_mod.set_key(loc["id"], lighting["id"]))
+    if plate and plate.exists():
+        # The location sheet carries the place's architecture, materials and light over; the
+        # closer the shot, the less of the place is in view and the less it weighs.
+        if weight := theme.set_weight.get(shot, SET_WEIGHT.get(shot, 0.3)):
+            refs.append(comfy.Ref([plate], face=False, weight=weight, end_at=0.6))
+        if shot in ("establishing", "wide"):
+            # Wide shots start from the sheet itself: the same place, with room for the people.
+            job.init_image = set_start(plate, w, h)
+            job.denoise = SET_DENOISE_WITH_PEOPLE if people or creatures else SET_DENOISE
+    return job
+
+
+def panel_path(ch: Chapter, i: int):
+    return config.chapter_dir(ch.series_id, ch.number) / "panels" / f"{i:03d}.png"
+
+
+async def render_next_panel(session: Session, series: Series, ch: Chapter) -> None:
+    """Render one missing panel; mark the chapter rendered once none are missing."""
+    panels = ch.script["panels"]
+    missing = [i for i in range(len(panels)) if not panel_path(ch, i).exists()]
+    if missing:
+        i = missing[0]
+        log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
+        await comfy.render(panel_job(series, ch, i), panel_path(ch, i))
+        if len(missing) > 1:
+            return
+    ch.status = ChapterStatus.rendered
+    _touch(session, ch)
+
+
+def letter(session: Session, series: Series, ch: Chapter) -> None:
+    images = []
+    for i, p in enumerate(ch.script["panels"]):
+        positions = [m.get("position", "center") for m in panel_people(p)]  # the regions they were drawn in
+        speaker_x = {m["character"]: comfy.region_center(k, positions) for k, m in enumerate(p.get("cast", []))}
+        images.append(lettering.letter_panel(panel_path(ch, i), p, speaker_x,
+                                             overlays=panel_overlays(series, p)))
+    ch.strips = lettering.stitch(images, config.chapter_dir(ch.series_id, ch.number))
+    ch.status = ChapterStatus.ready
+    ch.requested = False
+    _touch(session, ch)
