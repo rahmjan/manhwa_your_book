@@ -223,7 +223,7 @@ def test_design_model_draws_things_and_places_in_sentences(monkeypatch):
         out.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (job.width, job.height)).save(out)
 
-    async def design_model():
+    async def design_model(place=False):
         return ANIMA
 
     monkeypatch.setattr(comfy, "render", fake_render)
@@ -259,3 +259,30 @@ def test_design_workflow():
     assert kinds[:3] == ["UNETLoader", "CLIPLoader", "VAELoader"] and "CheckpointLoaderSimple" not in kinds
     sampler = next(n for n in nodes.values() if n["class_type"] == "KSampler")["inputs"]
     assert sampler["steps"] == 10 and sampler["cfg"] == 1.0
+
+
+def test_cut_out_sheets_are_recognised(tmp_path):
+    from PIL import ImageDraw
+    full, cut = tmp_path / "full.png", tmp_path / "cut.png"
+    Image.new("RGB", (400, 300), (60, 40, 30)).save(full)
+    im = Image.new("RGB", (400, 300), "white")
+    ImageDraw.Draw(im).rectangle((40, 30, 360, 270), fill=(60, 40, 30))
+    im.save(cut)
+    assert not pipeline.cut_out(full) and pipeline.cut_out(cut)
+
+
+def test_automatic_design_model_prefers_full_model_for_places(monkeypatch):
+    async def installed():
+        return {"anima-turbo-v1.1.safetensors": ANIMA,
+                "anima-aesthetic-v1.1.safetensors": comfy.Design("anima-aesthetic-v1.1.safetensors", "te", "t", "v",
+                                                                 dict(comfy.BASE_SAMPLING["anima"])),
+                "z-anime-distill-8step-fp8.safetensors": comfy.Design("z-anime-distill-8step-fp8.safetensors", "te",
+                                                                      "lumina2", "v", dict(comfy.DISTILLED_SAMPLING))}
+    monkeypatch.setattr(comfy, "design_models", installed)
+    monkeypatch.setitem(settings._settings, "design_model", "auto")
+    assert asyncio.run(comfy.design_model(place=True)).unet == "anima-aesthetic-v1.1.safetensors"
+    assert asyncio.run(comfy.design_model()).unet == "anima-turbo-v1.1.safetensors"
+    monkeypatch.setitem(settings._settings, "design_model", "z-anime-distill-8step-fp8.safetensors")
+    assert asyncio.run(comfy.design_model(place=True)).unet == "z-anime-distill-8step-fp8.safetensors"
+    monkeypatch.setitem(settings._settings, "design_model", "")
+    assert asyncio.run(comfy.design_model()) is None

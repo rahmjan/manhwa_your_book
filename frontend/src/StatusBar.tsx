@@ -77,7 +77,8 @@ export default function StatusBar() {
   const { data, refresh } = usePoll(api.status, 2000, () => true, [])
   const [models, setModels] = useState<string[]>([])
   const [imageModels, setImageModels] = useState<string[]>([])
-  const [designModels, setDesignModels] = useState<{ options: string[]; auto: string | null }>({ options: [], auto: null })
+  const [designModels, setDesignModels] = useState<{ options: string[]; auto: { places?: string; things?: string } }>({ options: [], auto: {} })
+  const { places: autoPlaces, things: autoThings } = designModels.auto
   const [claudeModels, setClaudeModels] = useState<string[]>([])
   const [catalog, setCatalog] = useState<LocalModel[]>([])
   const [ollamaCatalog, setOllamaCatalog] = useState<OllamaModel[]>([])
@@ -187,7 +188,9 @@ export default function StatusBar() {
         Places &amp; things
         <select className="lane" value={data.design_model} disabled={busy || !w.comfy}
           onChange={(e) => change(() => api.setDesignModel(e.target.value), 'drawing')}>
-          <option value="auto">Automatic{designModels.auto ? ` (${modelLabel(designModels.auto)})` : ' (drawing checkpoint)'}</option>
+          <option value="auto">Automatic ({!autoPlaces || !autoThings ? 'drawing checkpoint'
+            : autoPlaces === autoThings ? modelLabel(autoPlaces)
+            : `${modelLabel(autoPlaces)} for places, ${modelLabel(autoThings)} for things`})</option>
           <option value="">Drawing checkpoint (tags)</option>
           {designModels.options.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
         </select>

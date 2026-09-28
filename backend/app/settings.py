@@ -1,6 +1,7 @@
 """User settings changed from the UI, kept in DATA_DIR/settings.json."""
 
 import json
+from contextlib import contextmanager
 
 from . import config
 
@@ -36,6 +37,17 @@ _settings = {"text_model": CLAUDE, "claude_model": config.CLAUDE_MODEL,
              "auto_generate": True}
 if _FILE.exists():
     _settings.update(json.loads(_FILE.read_text()))
+
+
+@contextmanager
+def override(key: str, value):
+    """Use another value for key in this block, without saving it."""
+    old = _settings[key]
+    _settings[key] = value
+    try:
+        yield
+    finally:
+        _settings[key] = old
 
 
 def get(key: str):

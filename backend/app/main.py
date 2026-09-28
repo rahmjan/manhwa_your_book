@@ -263,7 +263,11 @@ async def set_image_model(body: ImageModelIn):
 async def design_models():
     """Models for places and things: "auto", "" (the drawing checkpoint), or an installed one."""
     installed = await comfy.design_models()
-    return {"options": list(installed), "auto": next(iter(installed), None)}
+    auto = {}
+    if installed:
+        with settings.override("design_model", settings.AUTO):
+            auto = {"places": (await comfy.design_model(place=True)).unet, "things": (await comfy.design_model()).unet}
+    return {"options": list(installed), "auto": auto}
 
 
 @app.put("/api/design-model")

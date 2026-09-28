@@ -212,7 +212,7 @@ export const api = {
   imageModels: () => req<{ options: string[] }>('/api/image-models'),
   setImageModel: (model: string) =>
     req('/api/image-model', { method: 'PUT', body: JSON.stringify({ model }) }),
-  designModels: () => req<{ options: string[]; auto: string | null }>('/api/design-models'),
+  designModels: () => req<{ options: string[]; auto: { places?: string; things?: string } }>('/api/design-models'),
   setDesignModel: (model: string) =>
     req('/api/design-model', { method: 'PUT', body: JSON.stringify({ model }) }),
   localModels: () => req<LocalModel[]>('/api/local-models'),

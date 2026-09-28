@@ -125,8 +125,11 @@ async def design_models() -> dict[str, Design]:
                                                      not kv[0].startswith("anima"), kv[0])))
 
 
-async def design_model() -> Design | None:
-    """The model places and things are drawn with, or None to draw them with the checkpoint."""
+async def design_model(place: bool = False) -> Design | None:
+    """The model places (location sheets) or things are drawn with, or None to draw them with the
+    checkpoint. Automatic: a full (not distilled) model for places, which are drawn once and set the
+    look of every panel there, and follows the negative prompt ("white background, cutaway");
+    the fast distilled one for things and panels."""
     choice = settings.get("design_model")
     if not choice:
         return None
@@ -134,9 +137,10 @@ async def design_model() -> Design | None:
         installed = await design_models()
     except httpx.HTTPError:
         return None
-    if choice == settings.AUTO:
-        return next(iter(installed.values()), None)
-    return installed.get(choice)
+    if choice != settings.AUTO:
+        return installed.get(choice)
+    ranked = sorted(installed.values(), key=lambda d: (_family(d.unet) != "anima", (d.sampling["cfg"] > 1) != place))
+    return next(iter(ranked), None)
 
 
 @dataclass

@@ -580,9 +580,30 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
             return True
         log.info("draw location sheet %s", key)
         doing(f"drawing {key}")
-        await comfy.render(set_job(series, key, await comfy.design_model()), path)
+        job = set_job(series, key, await comfy.design_model(place=True))
+        for attempt in range(SET_ATTEMPTS):
+            await comfy.render(job, path)
+            if not cut_out(path):
+                break
+            log.info("location sheet %s is a cut-out on white; drawing it again", key)
+            job.seed += 1
         return True
     return False
+
+
+SET_ATTEMPTS = 3
+
+
+def cut_out(path, band: float = 0.03, share: float = 0.35) -> bool:
+    """True when a picture's edges are mostly blank white: the place was drawn as a cut-away
+    diorama or a vignette on paper, not as a full background."""
+    with Image.open(path) as im:
+        a = im.convert("L")
+        w, h = a.size
+        bw, bh = max(1, int(w * band)), max(1, int(h * band))
+        edges = [a.crop(box) for box in ((0, 0, w, bh), (0, h - bh, w, h), (0, 0, bw, h), (w - bw, 0, w, h))]
+        white = sum(sum(e.histogram()[235:]) for e in edges)
+        return white / sum(e.width * e.height for e in edges) > share
 
 
 def set_job(series: Series, key: str, design: comfy.Design | None = None) -> comfy.Job:
@@ -595,7 +616,7 @@ def set_job(series: Series, key: str, design: comfy.Design | None = None) -> com
     seed = versions.seed(set_path(series.id, key), f"{series.id}:{key}")
     if design:
         return comfy.Job(positive=design_set_prompt(series.bible, theme, loc, lighting),
-                         negative=_join(DESIGN_NEGATIVE, world_negative, "people, person, 1girl, 1boy"),
+                         negative=_join(DESIGN_NEGATIVE, world_negative, "people, person, 1girl, 1boy", SET_DESIGN_NEGATIVE),
                          width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, design=design)
     return comfy.Job(
         positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
@@ -612,6 +633,8 @@ def set_job(series: Series, key: str, design: comfy.Design | None = None) -> com
 # tags, which the bible already has, in a sentence that says what the picture is.
 
 DESIGN_QUALITY = "masterpiece, best quality, score_7, safe"
+# A small room is otherwise often drawn as a cut-away diorama on white (see cut_out).
+SET_DESIGN_NEGATIVE = "white background, simple background, border, frame, cutaway, isometric, diorama"
 DESIGN_NEGATIVE = ("worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, "
                    "text, watermark, signature")
 
