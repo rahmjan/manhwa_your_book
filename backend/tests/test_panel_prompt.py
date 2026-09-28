@@ -189,3 +189,37 @@ def test_vehicle_inside_panel_prompt():
     job = pipeline.panel_job(series, ch, 0)
     assert "carriage" not in job.positive and "open door behind" in job.positive
     assert "wagon wheel" in job.negative
+
+
+def test_close_ups_get_no_body_reference(tmp_path, monkeypatch):
+    """A full-figure reference in a close-up makes the model draw a collage of panels."""
+    from PIL import Image
+
+    from app import sheets
+    face, body = tmp_path / "face.png", tmp_path / "body.png"
+    Image.new("RGB", (sheets.FACE.width, sheets.FACE.height)).save(face)
+    Image.new("RGB", (sheets.BODY.width, sheets.BODY.height)).save(body)
+    monkeypatch.setattr(pipeline, "ref_paths", lambda sid, lid: (face, body))
+    for shot, n_refs in (("close-up", 1), ("medium", 2)):
+        job = _job({"shot": shot, "location": "carriage", "art_prompt": shot,
+                    "cast": [{"look": "leylin_v1", "position": "center", "pose": "thinking"}]})
+        assert len(job.refs) == n_refs and job.refs[0].face
+
+
+def test_panels_without_cast_can_be_drawn_with_the_design_model():
+    from app import comfy
+    design = comfy.Design("anima-turbo-v1.1.safetensors", "te", "stable_diffusion", "vae", {})
+    series = _series()
+    series.bible["locations"][0].update(id="carriage_interior", name="Carriage Interior",
+                                        tags="indoors, small wooden room, wooden benches")
+    ch = Chapter(series_id=1, number=1, url="u", script={"panels": [
+        {"shot": "extreme close-up", "location": "carriage_interior", "entries": ["blade"],
+         "art_prompt": "blade resting on the carriage floor, dark background"},
+        {"shot": "medium", "location": "carriage_interior", "art_prompt": "x",
+         "cast": [{"look": "leylin_v1", "position": "center", "pose": "sitting"}]},
+    ]})
+    job = pipeline.design_panel_job(series, ch, 0, design)
+    assert job.design is design and "no humans" in job.positive
+    assert "Shown: Blade: dark metal, sword, runes" in job.positive
+    assert "the cramped inside of a carriage" in job.positive and "carriage floor" not in job.positive
+    assert pipeline.design_panel_job(series, ch, 1, design) is None  # the cast needs its references

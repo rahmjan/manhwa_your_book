@@ -622,15 +622,20 @@ def _place_world(style: dict, loc: dict) -> str:
     return ", ".join(t for t in _split(world) if not re.search(r"\b(?:clothes|clothing)\b", t, re.I))
 
 
-def design_set_prompt(bible: dict, theme: themes.Theme, loc: dict, lighting: dict) -> str:
-    style = bible.get("style", {})
+def _place_phrase(loc: dict) -> str:
+    """What a place is, in words: its name, or for the inside of a vehicle, what these models need
+    to draw it ("the inside of a carriage")."""
     name = loc.get("name") or loc["id"].replace("_", " ")
     if vehicle_inside(loc):
-        # The vehicle's name is what these models need: "the inside of a carriage" draws one.
         vehicle = (_VEHICLE.search(f"{loc['id'].replace('_', ' ')} {name}") or _VEHICLE.search(loc.get("tags", "")))
-        what = f"The cramped inside of a {vehicle.group(0).lower()}, seen from inside"
-    else:
-        what = f"{name}, the place itself"
+        return f"the cramped inside of a {vehicle.group(0).lower()}, seen from inside"
+    return name
+
+
+def design_set_prompt(bible: dict, theme: themes.Theme, loc: dict, lighting: dict) -> str:
+    style = bible.get("style", {})
+    phrase = _place_phrase(loc)
+    what = phrase[0].upper() + phrase[1:] if vehicle_inside(loc) else f"{phrase}, the place itself"
     world = _place_world(style, loc)
     things = entry_tags(bible, place_entries(bible, loc.get("entries") or []))
     return (f"{_tags_once(DESIGN_QUALITY, 'no humans, scenery', without_person_detail(style.get('positive_prefix', '')), theme.positive)}.\n"
@@ -1027,6 +1032,9 @@ CREATURE_WEIGHT = 0.35
 REGION_STRENGTH = 0.5
 
 
+CLOSE_SHOTS = ("close-up", "extreme close-up")
+
+
 def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     bible = series.bible
     panel = ch.script["panels"][i]
@@ -1088,7 +1096,9 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
             # Two angles average into a steadier identity than one.
             pick = ["side", "three_quarter"] if angle == "side" else ["front", "three_quarter"]
             refs.append(comfy.Ref(list(dict.fromkeys(views[v] for v in pick)), face=True, weight=0.4, mask=mask))
-        if body.exists():
+        if body.exists() and shot not in CLOSE_SHOTS:
+            # Not in close-ups: a full figure against "close-up" in a tall panel makes the model
+            # split it into a collage of several panels.
             view = sheets.views(body, sheets.BODY)[angle if angle in sheets.BODY.views else "front"]
             refs.append(comfy.Ref([view], face=False, weight=0.25, end_at=0.5, mask=mask))
     persons += [appearance(inside(e.get("tags", ""))) for e in extras]
@@ -1139,6 +1149,58 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     return job
 
 
+_CROWD = re.compile(r"\b(?:figures?|people|crowd|silhouettes?|someone|passers?-?by)\b", re.I)
+
+
+def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design) -> comfy.Job | None:
+    """A panel without cast or creatures (a close-up of a thing, an empty place, a crowd), drawn with
+    the design model, which follows the script's description far better; None for other panels,
+    which need the characters' references."""
+    panel = ch.script["panels"][i]
+    if panel.get("cast") or panel.get("creatures"):
+        return None
+    bible = series.bible
+    style = bible.get("style", {})
+    theme = themes.get(series.theme)
+    shot = panel.get("shot", "")
+    w, h = panel_size(shot)
+    loc, lighting = bible_mod.panel_place(bible, ch.script, panel)
+    world, world_negative = setting(style, loc)
+    extras = panel.get("extras") or []
+    counts = (count_tags([_person(e.get("tags", "")) for e in extras]) if extras
+              else "" if _CROWD.search(panel.get("art_prompt", "")) else "no humans")
+    known = bible_mod.entries(bible)
+    things = [f"{known[eid][1].get('name') or eid}: {entry_tags(bible, [eid])}" for eid in panel_entries(bible, panel)]
+    inside = without_vehicle if vehicle_inside(loc) else (lambda tags: tags)
+    art = inside(_without_counts(panel.get("art_prompt", "")))
+    text = [f"{art}."]
+    if extras:
+        text.append("People: " + "; ".join(appearance(inside(e.get("tags", ""))) for e in extras) + ".")
+    if things:
+        text.append("Shown: " + "; ".join(things) + ".")
+    if loc:
+        place = place_tags(loc, shot)
+        text.append(f"Place: {_place_phrase(loc)}{f' ({_place_world(style, loc)})' if world else ''}"
+                    f"{f': {place}' if place else ''}.")
+    if backdrop := theme.backdrop.get(shot, ""):
+        text.append(f"Background: {backdrop}.")
+    if lighting:
+        text.append(f"Light: {lighting.get('tags', '')}.")
+    rendering = without_person_detail(single_picture(style.get("positive_prefix", "")))
+    job = comfy.Job(
+        positive=f"{_tags_once(DESIGN_QUALITY, counts, rendering, theme.positive)}.\n" + " ".join(text),
+        negative=_join(DESIGN_NEGATIVE, world_negative, "" if extras else "people, person, 1girl, 1boy",
+                       "speech bubble, multiple panels, comic, collage"),
+        width=w, height=h, design=design,
+        seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
+    )
+    plate = loc and lighting and set_path(series.id, bible_mod.set_key(loc["id"], lighting["id"]))
+    if plate and plate.exists() and shot in ("establishing", "wide"):
+        job.init_image = set_start(plate, w, h)
+        job.denoise = SET_DENOISE_WITH_PEOPLE if extras else SET_DENOISE
+    return job
+
+
 def panel_path(ch: Chapter, i: int):
     return config.chapter_dir(ch.series_id, ch.number) / "panels" / f"{i:03d}.png"
 
@@ -1150,7 +1212,9 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
     if missing:
         i = missing[0]
         log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
-        await comfy.render(panel_job(series, ch, i), panel_path(ch, i))
+        design = await comfy.design_model()
+        job = design and design_panel_job(series, ch, i, design) or panel_job(series, ch, i)
+        await comfy.render(job, panel_path(ch, i))
         if len(missing) > 1:
             return
     ch.status = ChapterStatus.rendered
