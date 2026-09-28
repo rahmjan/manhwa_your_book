@@ -1033,6 +1033,13 @@ REGION_STRENGTH = 0.5
 
 
 CLOSE_SHOTS = ("close-up", "extreme close-up")
+_LIGHT_SOURCE = re.compile(r"\s+(?:through|from|between|behind|over|across|under|on|off)\s+.*$", re.I)
+
+
+def light_only(tags: str) -> str:
+    """Lighting tags without where the light comes from: in a close-up, "light through plank gaps"
+    puts planks in front of the face."""
+    return ", ".join(dict.fromkeys(_LIGHT_SOURCE.sub("", t) for t in _split(tags)))
 # A face filling a tall panel is otherwise drawn as a grid of faces or a strip of shots.
 CLOSE_FRAMING = {"close-up": "portrait, upper body", "extreme close-up": "portrait"}
 
@@ -1081,7 +1088,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         if shot in ("establishing", "wide"):
             scene.append(entry_tags(bible, place_entries(bible, loc.get("entries") or [])))
     if lighting:
-        scene.append(lighting.get("tags", ""))
+        scene.append(light_only(lighting.get("tags", "")) if shot in CLOSE_SHOTS else lighting.get("tags", ""))
 
     persons = []  # each drawn person's tags, in panel_people order
     refs = []

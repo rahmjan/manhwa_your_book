@@ -224,3 +224,8 @@ def test_panels_without_cast_can_be_drawn_with_the_design_model():
     assert "Shown: Blade: dark metal, sword, runes" in job.positive
     assert "the cramped inside of a carriage" in job.positive and "carriage floor" not in job.positive
     assert pipeline.design_panel_job(series, ch, 1, design) is None  # the cast needs its references
+
+
+def test_close_up_light_leaves_out_where_it_comes_from():
+    assert pipeline.light_only("evening, golden sunset light through plank gaps, dust in the air") == (
+        "evening, golden sunset light, dust in the air")
