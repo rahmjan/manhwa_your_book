@@ -202,8 +202,8 @@ def _bubble_layout(bubble: dict, wrap: int = 22):
     if kind == "sfx":
         f = font(56)
         wrapped = _wrap(bubble["text"], 14)
-        tw, th = _text_box(wrapped, f)
-        return f, wrapped, tw, th, 0, 0
+        l, t, r, b = _sfx_box(wrapped, f)
+        return f, wrapped, r - l, b - t, 0, 0
     shout = kind == "shout"
     f = font(34 if shout else 26 if kind == "whisper" else 28)
     wrapped = _wrap(bubble["text"].upper() if shout else bubble["text"], wrap)
@@ -212,6 +212,15 @@ def _bubble_layout(bubble: dict, wrap: int = 22):
         return f, wrapped, tw, th, 30, 22
     # an ellipse needs ~sqrt(2) more room than its text box
     return f, wrapped, tw, th, int(tw * 0.22) + 26, int(th * 0.25) + 22
+
+
+SFX_STROKE = 4
+
+
+def _sfx_box(text: str, f) -> tuple[int, int, int, int]:
+    """Where sound-effect text is inked, outline included, relative to where it is drawn."""
+    return tuple(int(v) for v in _probe.multiline_textbbox((0, 0), text, font=f, spacing=6,
+                                                          stroke_width=SFX_STROKE))
 
 
 def _tail(d: ImageDraw.ImageDraw, box, target, fill, outline):
@@ -246,7 +255,11 @@ def _draw_bubble(img: Image.Image, placer: Placer, bubble: dict, speaker_x: dict
     x, y = spot
 
     if kind == "sfx":
-        d.multiline_text((x, y), wrapped, font=f, fill=(255, 230, 60), stroke_width=4, stroke_fill=INK)
+        # Drawn so its ink (outline and the font's top offset included) fills the reserved box;
+        # drawn at the box's corner it spilled below it, under the next bubble.
+        l, t, _, _ = _sfx_box(wrapped, f)
+        d.multiline_text((x - l, y - t), wrapped, font=f, fill=(255, 230, 60), spacing=6,
+                         stroke_width=SFX_STROKE, stroke_fill=INK)
         return True
 
     box = (x, y, x + w, y + h)

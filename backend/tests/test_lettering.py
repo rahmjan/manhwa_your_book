@@ -120,3 +120,17 @@ def test_overlay_cutout_takes_out_a_gray_background(tmp_path):
     assert cut.getpixel((0, 0)) == (0, 0, 0)  # the background is black: see-through when screened
     r, g, b = cut.getpixel((cut.width // 2, cut.height // 2))
     assert r == 0 and 130 < g < 150 and b == 255  # the glow is stretched back to full range
+
+
+def test_sfx_ink_stays_in_its_box():
+    from PIL import Image as _Image
+
+    from app import lettering as L
+    f, wrapped, tw, th, _, _ = L._bubble_layout({"type": "sfx", "text": "Clatter... clatter"})
+    img = _Image.new("RGB", (tw + 200, th + 200), "white")
+    d = L.ImageDraw.Draw(img)
+    l, t, _, _ = L._sfx_box(wrapped, f)
+    d.multiline_text((100 - l, 100 - t), wrapped, font=f, fill=(255, 230, 60), spacing=6,
+                     stroke_width=L.SFX_STROKE, stroke_fill=L.INK)
+    box = _Image.eval(img.convert("L"), lambda v: 255 if v < 250 else 0).getbbox()
+    assert box[0] >= 99 and box[1] >= 99 and box[2] <= 100 + tw + 1 and box[3] <= 100 + th + 1
