@@ -200,7 +200,8 @@ async def build_bible(session: Session, series: Series, progress=lambda what: No
             e["first_chapter"] = ch.number
     series.bible = bible_mod.slug_lightings(bible)
     series.look_requests = None
-    series.entry_requests = list(bible_mod.entries(bible))  # every entry gets its picture
+    # Chapters draw the entries they show; the rest are drawn when the GPU has nothing else to do.
+    series.entry_requests = None
     _touch(session, series)
 
 
@@ -331,11 +332,8 @@ async def script(session: Session, series: Series, ch: Chapter) -> None:
         ]
         result = await llm.ask_json(_script_prompt(series), "\n\n".join(parts), schemas.SCRIPT)
     update = result.pop("bible_update", None)
-    before = bible_mod.entries(series.bible)
     series.bible = bible_mod.apply_scenes(bible_mod.apply_update(series.bible, update, ch.number),
                                           result.get("scenes") or [])
-    new_entries = [eid for eid in bible_mod.entries(series.bible) if eid not in before]
-    series.entry_requests = [*(series.entry_requests or []), *new_entries]
     _touch(session, series)
     result["panels"] = bible_mod.normalize_panels(series.bible, result["panels"])
     bible_mod.normalize_scenes(result)

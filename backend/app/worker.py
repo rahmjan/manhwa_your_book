@@ -392,7 +392,33 @@ async def _tick(step) -> bool:
     return False
 
 
-async def _lane(name: str, step, needs_comfy: bool) -> None:
+async def _gpu_backfill(session: Session) -> bool:
+    """When nothing is waiting to be read: the pictures of the other bible entries (the glossary on
+    the series page) of the series read last. Chapters draw the entries they show themselves."""
+    prog = session.exec(select(Progress).order_by(Progress.updated_at.desc())).first()
+    series = prog and session.get(Series, prog.series_id)
+    if not series or not series.bible or _blocked(f"entries:{series.id}"):
+        return False
+    missing = [eid for eid, (category, e) in bible_mod.entries(series.bible).items()
+               if bible_mod.has_picture(category, e) and not pipeline.entry_path(series.id, category, eid).exists()]
+    try:
+        return await pipeline.draw_next_entry(series, missing, lambda what: _doing("gpu", f"{what} (glossary)"))
+    except Exception as e:
+        log.exception("drawing entry pictures failed")
+        state["gpu_error"] = f"drawing glossary pictures failed: {str(e).strip()[:300] or type(e).__name__}"
+        _fail(f"entries:{series.id}", 5 * 60)
+        return False
+
+
+async def _gpu_tick() -> bool:
+    if await _tick(_gpu_step):
+        return True
+    with Session(engine) as session:
+        return await _gpu_backfill(session)
+
+
+async def _lane(name: str, tick_fn, needs_comfy: bool) -> None:
+    """Run tick_fn (one step of work; True if it did something) until stopped."""
     log.info("%s lane started", name)
     comfy.lane.set(name)  # ComfyUI progress of this lane's prompts is reported under its name
     while True:
@@ -401,7 +427,7 @@ async def _lane(name: str, step, needs_comfy: bool) -> None:
             if needs_comfy:
                 state["comfy"] = await comfy.is_up()
             if not paused[name] and not _mutating and (not needs_comfy or state["comfy"]):
-                tick = _ticks[name] = asyncio.create_task(_tick(step))
+                tick = _ticks[name] = asyncio.create_task(tick_fn())
                 await asyncio.wait({tick})
                 if tick.cancelled():
                     log.info("%s lane stopped", name)
@@ -421,6 +447,6 @@ async def _lane(name: str, step, needs_comfy: bool) -> None:
 async def run() -> None:
     log.info("worker: chapter settings %s", {k: settings.get(k) for k in settings.CHAPTER_LIMITS})
     await asyncio.gather(
-        _lane("claude", _claude_step, needs_comfy=False),
-        _lane("gpu", _gpu_step, needs_comfy=True),
+        _lane("claude", lambda: _tick(_claude_step), needs_comfy=False),
+        _lane("gpu", _gpu_tick, needs_comfy=True),
     )

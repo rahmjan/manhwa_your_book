@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from PIL import Image
 from sqlmodel import Session, select
@@ -289,3 +290,35 @@ def test_requested_pictures_are_drawn_without_any_chapter(monkeypatch):
     assert all(p.exists() for p in pipeline.ref_paths(sid, "hero_v1"))
     with Session(engine) as s:
         assert s.get(Series, sid).ref_requests == []
+
+
+def test_glossary_pictures_wait_until_nothing_else_is_drawn(monkeypatch):
+    """Entry pictures no chapter needs are drawn only when the GPU is idle, for the series read last."""
+    from app import comfy, pipeline
+
+    drawn = []
+
+    async def fake_render(job, out):
+        drawn.append(out.stem)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8)).save(out)
+
+    async def has_node(name):
+        return True
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    monkeypatch.setattr(comfy, "has_node", has_node)
+    init_db()
+    bible = {**BIBLE, "items": [{"id": "ring", "name": "Ring", "tags": "ring"}]}
+    with Session(engine) as s:
+        series = Series(title="G", start_url="http://novel/1", bible=bible)
+        s.add(series)
+        s.commit()
+        s.refresh(series)
+        s.add(Progress(series_id=series.id, chapter_number=1, updated_at=datetime.now(UTC) + timedelta(days=1)))
+        s.commit()
+        sid = series.id
+        assert asyncio.run(worker._gpu_step(s, series)) is False  # no chapter, no requests
+        assert asyncio.run(worker._gpu_backfill(s)) is True and drawn == ["ring"]
+        assert pipeline.entry_path(sid, "items", "ring").exists()
+        assert asyncio.run(worker._gpu_backfill(s)) is False

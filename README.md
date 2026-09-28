@@ -7,7 +7,8 @@ chapter you're reading plus the **next 3** generated, and remembers your positio
   the series bible (style, characters, locations, and glossary-like entries: items, abilities, factions,
   races, monsters, animals, materials and others) and turns each chapter into a panel script. Every entry
   gets a picture, drawn from the smallest pieces up: an entry's parts first, then the entry, then the
-  looks, places and panels that show it.
+  looks, places and panels that show it. Pictures a chapter needs are drawn before its panels; the
+  rest of the glossary is drawn when the GPU has nothing else to do.
 - **ComfyUI (local GPU)** draws the panels. The app adds speech bubbles and stitches the panels into strips.
 
 ## Run after Setup
@@ -41,6 +42,17 @@ chapter you're reading plus the **next 3** generated, and remembers your positio
    # plus the IP-Adapter models: ip-adapter-plus(-face)_sdxl_vit-h and CLIP-ViT-H-14 (see app/config.py)
    .venv/bin/python main.py
    ```
+   Places and things (location sheets, items, system windows) are drawn with a model that reads plain
+   sentences, since tag models don't know what e.g. the inside of a carriage looks like. Install
+   [Anima](https://huggingface.co/circlestone-labs/Anima) (Turbo is fast and fits 8 GB):
+   ```bash
+   A=$M/circlestone-labs/Anima/resolve/main/split_files
+   curl -L -o models/diffusion_models/anima-turbo-v1.1.safetensors $A/diffusion_models/anima-turbo-v1.1.safetensors
+   curl -L -o models/text_encoders/qwen_3_06b_base.safetensors $A/text_encoders/qwen_3_06b_base.safetensors
+   curl -L -o models/vae/qwen_image_vae.safetensors $A/vae/qwen_image_vae.safetensors
+   ```
+   The Drawing card's **Places & things** selector picks it automatically (Z-Image / Z-Anime work
+   too); without one, they are drawn with the checkpoint from tags.
    Any SDXL anime checkpoint works (choose it in the Drawing card); NoobAI-XL is an Illustrious
    fine-tune and the OpenPose ControlNet above is trained for it. The ControlNet holds every
    character sheet to the same layout (face: front, three-quarter, side; body: front, side,
