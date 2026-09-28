@@ -286,3 +286,19 @@ def test_automatic_design_model_prefers_full_model_for_places(monkeypatch):
     assert asyncio.run(comfy.design_model(place=True)).unet == "z-anime-distill-8step-fp8.safetensors"
     monkeypatch.setitem(settings._settings, "design_model", "")
     assert asyncio.run(comfy.design_model()) is None
+
+
+def test_collages_are_recognised(tmp_path):
+    from PIL import ImageDraw
+    rng = __import__("random").Random(1)
+    one, split = tmp_path / "one.png", tmp_path / "split.png"
+    im = Image.new("RGB", (300, 400), (90, 70, 60))
+    d = ImageDraw.Draw(im)
+    for _ in range(200):  # busy picture, no line across
+        x, y = rng.randrange(300), rng.randrange(400)
+        d.ellipse((x, y, x + 20, y + 20), fill=(rng.randrange(256), 40, 40))
+    im.save(one)
+    d.rectangle((0, 198, 300, 201), fill="black")  # a gutter
+    d.rectangle((0, 202, 300, 400), fill=(200, 180, 160))
+    im.save(split)
+    assert not pipeline.collage(one) and pipeline.collage(split)

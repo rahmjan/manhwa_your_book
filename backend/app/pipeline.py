@@ -7,6 +7,7 @@ import re
 import shutil
 from datetime import UTC, datetime
 
+import numpy as np
 from PIL import Image, ImageOps
 from sqlmodel import Session, select
 
@@ -1233,6 +1234,26 @@ def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design) 
     return job
 
 
+PANEL_ATTEMPTS = 3
+
+
+def collage(path, margin: float = 0.06, step: int = 20, cover: float = 0.9) -> bool:
+    """True when a picture is split into panels: a straight line crosses it from edge to edge.
+
+    Measured over a 3-pixel window, so a thin gutter counts as well as a hard cut. Drawn edges
+    and horizons rarely cross more than ~70% of the width; gutters cross all of it.
+    """
+    with Image.open(path) as im:
+        a = np.asarray(im.convert("RGB"), dtype=np.int16)
+    for axis in (0, 1):
+        n = a.shape[axis]
+        d = np.abs(np.take(a, range(3, n), axis=axis) - np.take(a, range(n - 3), axis=axis)).max(axis=2)
+        share = (d > step).mean(axis=1 - axis)
+        if (share[int(n * margin):int(n * (1 - margin))] > cover).any():
+            return True
+    return False
+
+
 def panel_path(ch: Chapter, i: int):
     return config.chapter_dir(ch.series_id, ch.number) / "panels" / f"{i:03d}.png"
 
@@ -1246,7 +1267,13 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
         log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
         design = await comfy.design_model()
         job = design and design_panel_job(series, ch, i, design) or panel_job(series, ch, i)
-        await comfy.render(job, panel_path(ch, i))
+        shot = panels[i].get("shot", "")
+        for attempt in range(PANEL_ATTEMPTS):
+            await comfy.render(job, panel_path(ch, i))
+            if shot in ("establishing", "wide") or not collage(panel_path(ch, i)):
+                break
+            log.info("s%s ch%s panel %d is a collage; drawing it again", series.id, ch.number, i + 1)
+            job.seed += 1
         if len(missing) > 1:
             return
     ch.status = ChapterStatus.rendered
