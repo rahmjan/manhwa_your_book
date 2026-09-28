@@ -93,6 +93,12 @@ light's tags, and each location + lighting is drawn once, empty, as a **location
 (listed under Locations on the series page, with Regenerate and earlier versions). Panels use
 it as their background reference, and wide shots are painted over it, so a place looks the same
 in every panel and chapter that uses it. Scripts written before scenes are drawn as before.
+With a **Places & things** model installed (see Setup), location sheets are drawn with it from the
+place's name and tags in a sentence; the inside of a vehicle is described as such ("the cramped
+inside of a carriage, seen from inside"), while panels there leave the vehicle's name out, since
+the drawing checkpoint would draw the carriage itself standing in a room. A sheet drawn as a
+cut-away on white is drawn again. Panels without characters (a thing in close-up, an empty place)
+are drawn entirely with that model too.
 
 **Art theme**: when adding a novel on the home page, choose a theme (also changeable on the
 series page). **Exiled Heavy Knight (dark)** draws like the webtoon of *The Exiled Heavy Knight
@@ -106,7 +112,10 @@ When more than one person is in a panel, each one's tags are applied only to the
 image (regional prompts), so hair, clothes and sex don't bleed between characters. A faction's tags
 are not added to its members (their outfit tags say what they wear), and a location's entries are
 things only, never a faction or race, so a place doesn't put masked escorts into every panel there.
-Close-ups leave the location's tags out, and medium shots use only its first three.
+Close-ups leave the location's tags out (and where the light comes from: "light through plank
+gaps" would put planks across the face), and medium shots use only its first three. Close-ups are
+framed as portraits and get only the face reference: a full figure in a tall close-up panel is
+drawn as a collage of several shots.
 
 The **Chapters** card has **Disable automatic generation**: chapters are then
 only scripted and drawn when you ask (**Generate** in the chapter list or
