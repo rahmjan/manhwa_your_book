@@ -49,6 +49,10 @@ def _doing(lane: str, what: str | None) -> None:
         state["since"][lane] = time.time() if what else None
 
 
+def gpu_doing(what: str) -> None:
+    _doing("gpu", what)
+
+
 def _blocked(key: str) -> bool:
     return _backoff.get(key, 0) > time.time()
 
@@ -219,9 +223,8 @@ async def _gpu_step(session: Session, series: Series) -> bool:
                if eid in known_entries and bible_mod.has_picture(*known_entries[eid])]
         key = f"entries:{series.id}"
         if ids and not _blocked(key):
-            _doing("gpu", f"drawing {ids[0]}")
             try:
-                if await pipeline.draw_next_entry(series, ids):
+                if await pipeline.draw_next_entry(series, ids, gpu_doing):
                     state["gpu_error"] = None
                     return True
             except Exception as e:
@@ -243,9 +246,8 @@ async def _gpu_step(session: Session, series: Series) -> bool:
         lids = [lid for lid in series.ref_requests if lid in known]
         key = f"refs:{series.id}"
         if lids and not _blocked(key):
-            _doing("gpu", f"drawing {lids[0]}")
             try:
-                if await pipeline.draw_next_reference(series, lids, use_refs):
+                if await pipeline.draw_next_reference(series, lids, use_refs, gpu_doing):
                     state["gpu_error"] = None
                     return True
             except Exception as e:
@@ -265,9 +267,8 @@ async def _gpu_step(session: Session, series: Series) -> bool:
         keys = [k for k in series.set_requests if k in known_sets]
         key = f"sets:{series.id}"
         if keys and not _blocked(key):
-            _doing("gpu", f"drawing {keys[0]}")
             try:
-                if await pipeline.draw_next_set(series, keys):
+                if await pipeline.draw_next_set(series, keys, gpu_doing):
                     state["gpu_error"] = None
                     return True
             except Exception as e:
@@ -295,17 +296,14 @@ async def _gpu_step(session: Session, series: Series) -> bool:
             return False
         try:
             if ch.status == ChapterStatus.scripted:
-                _doing("gpu", f"entry pictures for ch{n}")
-                if await pipeline.draw_next_entry(series, pipeline.entries_needed(series, [ch])):
+                def doing(what: str, n=n):
+                    _doing("gpu", f"{what} for ch{n}")
+                if await pipeline.draw_next_entry(series, pipeline.entries_needed(series, [ch]), doing):
                     return True
-                if use_refs:
-                    needed = pipeline.looks_needed(series, [ch])
-                    _doing("gpu", f"character references for ch{n}")
-                    if await pipeline.draw_next_reference(series, needed):
-                        return True
-                places = pipeline.sets_needed(series, [ch])
-                _doing("gpu", f"location sheets for ch{n}")
-                if await pipeline.draw_next_set(series, places):
+                if use_refs and await pipeline.draw_next_reference(series, pipeline.looks_needed(series, [ch]),
+                                                                   doing=doing):
+                    return True
+                if await pipeline.draw_next_set(series, pipeline.sets_needed(series, [ch]), doing):
                     return True
                 panels = ch.script["panels"]
                 done = sum(pipeline.panel_path(ch, i).exists() for i in range(len(panels)))

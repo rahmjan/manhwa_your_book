@@ -168,3 +168,24 @@ def test_appearance_uses_the_models_hair_tags():
     assert pipeline.appearance("1boy, sparkling golden hair, short hair") == "1boy, blonde hair, short hair"
     assert pipeline.appearance("fair hair, blue eyes") == "light blonde hair, blue eyes"
     assert pipeline.appearance("platinum blonde hair") == "platinum blonde hair"
+
+
+def test_vehicle_inside_leaves_the_vehicle_out():
+    inside = {"id": "carriage_interior", "name": "Carriage Interior", "tags": "indoors, small wooden room"}
+    camp = {"id": "caravan_camp", "name": "Camp", "tags": "outdoors, wooden carriages parked in a circle"}
+    assert pipeline.vehicle_inside(inside) and not pipeline.vehicle_inside(camp)
+    assert pipeline.without_vehicle("motion lines of bouncing carriage, empty carriage, open carriage door behind, "
+                                    "inside a horse-drawn carriage, standing at open carriage door") == (
+        "motion lines of bouncing, open door behind, standing at open door")
+
+
+def test_vehicle_inside_panel_prompt():
+    series = _series()
+    series.bible["locations"][0].update(id="carriage_interior", name="Carriage Interior",
+                                        tags="indoors, small wooden room, wooden benches")
+    ch = Chapter(series_id=1, number=1, url="u", script={"panels": [{
+        "shot": "medium", "location": "carriage_interior", "art_prompt": "medium shot, open carriage door behind",
+        "cast": [{"look": "leylin_v1", "position": "center", "pose": "bouncing with the carriage, sitting"}]}]})
+    job = pipeline.panel_job(series, ch, 0)
+    assert "carriage" not in job.positive and "open door behind" in job.positive
+    assert "wagon wheel" in job.negative

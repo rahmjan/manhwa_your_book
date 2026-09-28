@@ -460,8 +460,14 @@ def looks_needed(series: Series, chapters: list[Chapter]) -> list[str]:
     return out
 
 
-async def draw_next_reference(series: Series, look_ids: list[str], use_refs: bool = True) -> bool:
-    """Draw one missing character sheet (body first, then the face from it). False if none missing."""
+def _quiet(what: str) -> None:
+    pass
+
+
+async def draw_next_reference(series: Series, look_ids: list[str], use_refs: bool = True, doing=_quiet) -> bool:
+    """Draw one missing character sheet (body first, then the face from it). False if none missing.
+
+    `doing` is told what is being drawn (for the status line)."""
     known = bible_mod.looks(series.bible)
     style = series.bible.get("style", {})
     world, world_negative = setting(style)
@@ -470,7 +476,7 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
     for lid in look_ids:
         char, look = known[lid]
         # The race, faction and items the look shows are drawn first; the look is built from them.
-        if await draw_next_entry(series, look.get("entries") or []):
+        if await draw_next_entry(series, look.get("entries") or [], doing):
             return True
         face, body = ref_paths(series.id, lid)
         # Sex tags up front: the sheet tags ("multiple views") otherwise pull toward girls.
@@ -495,6 +501,7 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
                 # A later look of the same person: keep the face of the look it is based on.
                 refs = [comfy.Ref([sheets.views(base_face, sheets.FACE)["front"]], face=True, weight=0.35, start_at=0.3)]
             log.info("draw body sheet %s", lid)
+            doing(f"drawing {lid} body")
             await comfy.render(comfy.Job(
                 positive=_join(prefix, BODY_FRAMING, person), negative=look_negative,
                 width=sheets.BODY.width, height=sheets.BODY.height, seed=versions.seed(body, lid), refs=refs,
@@ -504,6 +511,7 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
             return True
         if not face.exists():
             log.info("draw face sheet %s", lid)
+            doing(f"drawing {lid} face")
             job = comfy.Job(
                 positive=_join(prefix, FACE_FRAMING, person), negative=look_negative,
                 width=sheets.FACE.width, height=sheets.FACE.height, seed=versions.seed(face, lid),
@@ -557,32 +565,39 @@ def sets_needed(series: Series, chapters: list[Chapter]) -> list[str]:
     return out
 
 
-async def draw_next_set(series: Series, keys: list[str]) -> bool:
+async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
     """Draw one missing location sheet. False if none missing."""
     known = bible_mod.sets(series.bible)
-    style = series.bible.get("style", {})
-    model_positive, model_negative = model_tags()
     for key in keys:
         path = set_path(series.id, key)
         if path.exists() or key not in known:
             continue
-        loc, lighting = known[key]
-        things = place_entries(series.bible, loc.get("entries") or [])
-        if await draw_next_entry(series, things):
+        loc, _ = known[key]
+        if await draw_next_entry(series, place_entries(series.bible, loc.get("entries") or []), doing):
             return True
-        world, world_negative = setting(style, loc)
-        theme = themes.get(series.theme)
         log.info("draw location sheet %s", key)
-        await comfy.render(comfy.Job(
-            positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
-                           world, SET_FRAMING,
-                           loc.get("tags", ""), entry_tags(series.bible, things), lighting.get("tags", "")),
-            negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE),
-            width=SET_SIZE[0], height=SET_SIZE[1], seed=versions.seed(path, f"{series.id}:{key}"),
-            sampling=comfy.QUALITY_SAMPLING,
-        ), path)
+        doing(f"drawing {key}")
+        await comfy.render(set_job(series, key), path)
         return True
     return False
+
+
+def set_job(series: Series, key: str) -> comfy.Job:
+    loc, lighting = bible_mod.sets(series.bible)[key]
+    style = series.bible.get("style", {})
+    model_positive, model_negative = model_tags()
+    things = place_entries(series.bible, loc.get("entries") or [])
+    world, world_negative = setting(style, loc)
+    theme = themes.get(series.theme)
+    return comfy.Job(
+        positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
+                       world, SET_FRAMING,
+                       place_tags(loc, "establishing"), entry_tags(series.bible, things), lighting.get("tags", "")),
+        negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE,
+                       VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else ""),
+        width=SET_SIZE[0], height=SET_SIZE[1], seed=versions.seed(set_path(series.id, key), f"{series.id}:{key}"),
+        sampling=comfy.QUALITY_SAMPLING,
+    )
 
 
 def set_start(plate, width: int, height: int):
@@ -704,7 +719,7 @@ def ability_user(bible: dict, entry: dict) -> tuple[str, str | None]:
     return _join(sex, appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", ""))), look["id"]
 
 
-async def draw_next_entry(series: Series, ids: list[str]) -> bool:
+async def draw_next_entry(series: Series, ids: list[str], doing=_quiet) -> bool:
     """Draw one missing entry picture, parts first. False if none missing."""
     bible = series.bible
     known = bible_mod.entries(bible)
@@ -771,6 +786,7 @@ async def draw_next_entry(series: Series, ids: list[str]) -> bool:
         job.seed = versions.seed(path, f"{series.id}:{category}:{eid}")
         job.sampling = comfy.QUALITY_SAMPLING
         log.info("draw %s picture %s", category, eid)
+        doing(f"drawing {eid}")
         await comfy.render(job, path)
         return True
     return False
@@ -863,8 +879,37 @@ PLACE_TAGS = {"establishing": None, "wide": None, "medium": 3, "over-the-shoulde
 
 def place_tags(loc: dict, shot: str) -> str:
     n = PLACE_TAGS.get(shot, 3)
-    tags = _split(loc.get("tags", ""))
+    tags = _split(without_vehicle(loc.get("tags", "")) if vehicle_inside(loc) else loc.get("tags", ""))
     return ", ".join(tags if n is None else tags[:n])
+
+
+# Inside a vehicle, its name draws the vehicle itself, from outside, standing in the room ("bouncing
+# carriage", "open carriage door behind"). The inside of one is drawn as the small room it is.
+_VEHICLE = re.compile(r"\b(?:(?:horse[- ]drawn|wooden|travel(?:ing)?|covered)\s+)*"
+                      r"(?:carriage|wagon|cart|coach|stagecoach|caravan)s?(?:'s)?\b", re.I)
+_DANGLING = re.compile(r"(?:\s+\b(?:of|in|on|with|from|inside|at|the|a|an|to|by)\b)+$", re.I)
+VEHICLE_INSIDE_NEGATIVE = ("wagon wheel, wheels, horse, carriage exterior, outdoors, road, hallway, corridor, "
+                           "high ceiling, large room")
+
+
+def vehicle_inside(loc: dict | None) -> bool:
+    """True for the inside of a carriage, wagon or the like: an indoor place named after one."""
+    if not loc:
+        return False
+    name = f"{loc.get('id', '')} {loc.get('name', '')}".replace("_", " ")
+    return bool(_VEHICLE.search(name) or _VEHICLE.search(loc.get("tags", ""))) and bool(
+        re.search(r"\b(?:indoors|interior|inside)\b", f"{name}, {loc.get('tags', '')}", re.I))
+
+
+def without_vehicle(tags: str) -> str:
+    """Tags with the vehicle's name taken out ("standing at open carriage door" -> "standing at open door")."""
+    out = []
+    for t in _split(tags):
+        t = re.sub(r"\s{2,}", " ", _VEHICLE.sub("", t)).strip()
+        t = _DANGLING.sub("", " " + t).strip()
+        if t and t.lower() not in ("interior", "inside", "empty"):
+            out.append(t)
+    return ", ".join(out)
 
 
 def panel_people(panel: dict) -> list[dict]:
@@ -937,6 +982,8 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         repeated |= {t.lower() for t in _split(f"{look.get('appearance_tags', '')}, {look.get('outfit_tags', '')}")}
     art = ", ".join(t for t in _split(art) if t.lower() not in repeated)
     loc, lighting = bible_mod.panel_place(bible, ch.script, panel)
+    inside = without_vehicle if vehicle_inside(loc) else (lambda tags: tags)
+    art = inside(art)
     world, world_negative = setting(style, loc)
     model_positive, model_negative = model_tags()
     prefix = _join(single_picture(style.get("positive_prefix", "")), model_positive, theme.positive, world)
@@ -955,7 +1002,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         char, look = known[m["look"]]
         # A held item comes from the pose; outfit items would be put in the hands of every panel.
         tags = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")),
-                     worn_entry_tags(bible, look.get("entries") or []), m.get("pose", ""))
+                     worn_entry_tags(bible, look.get("entries") or []), inside(m.get("pose", "")))
         persons.append(tags)
         face, body = ref_paths(series.id, m["look"])
         angle = view_angle(f"{m.get('pose', '')}, {panel.get('art_prompt', '')}")
@@ -967,10 +1014,10 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         if body.exists():
             view = sheets.views(body, sheets.BODY)[angle if angle in sheets.BODY.views else "front"]
             refs.append(comfy.Ref([view], face=False, weight=0.25, end_at=0.5, mask=mask))
-    persons += [appearance(e.get("tags", "")) for e in extras]
+    persons += [appearance(inside(e.get("tags", ""))) for e in extras]
     for c, mask in zip(creatures, masks[len(cast) + len(extras):]):
         category, entry = known_entries[c["entry"]]
-        persons.append(_join(entry_tags(bible, [c["entry"]]), c.get("pose", "")))
+        persons.append(_join(entry_tags(bible, [c["entry"]]), inside(c.get("pose", ""))))
         sheet = entry_path(series.id, category, c["entry"])
         if sheet.exists():
             angle = view_angle(f"{c.get('pose', '')}, {panel.get('art_prompt', '')}")
@@ -996,6 +1043,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     job = comfy.Job(
         positive=positive,
         negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, PANEL_NEGATIVE,
+                       VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else "",
                        sex_negative(people, _join(positive, *persons))),
         width=w, height=h,
         seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
