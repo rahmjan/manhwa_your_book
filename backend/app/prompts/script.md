@@ -54,6 +54,10 @@ The script is the only source for drawing, so it must contain everything the art
    - scene: the id of the scene the panel belongs to.
    - cast: the bible characters visible in the panel, max 3, left to right, each with the look id they
      have at that moment, a position (left/center/right), and pose tags (pose, expression, temporary state).
+     Pose tags are the image model's (danbooru) tags for what the camera sees: "lying on back, on floor",
+     "hand on own chin", "blood on face", "bruise on cheek", "bandaged head". Only what is visible in
+     the shot: a wound on the back of the head can't be seen in a face close-up, so it is left out
+     (or shown as "blood on hair"), not drawn as something on the face.
      A character who only speaks off-panel is NOT in the cast.
      Never use a bible character's look for someone else.
    - extras: max 2 unnamed or one-off people visible in the panel who are not in the bible (servants,
