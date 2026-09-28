@@ -88,6 +88,7 @@ async def status():
         "claude_model": settings.get("claude_model"),
         "claude_effort": settings.get("claude_effort"),
         "image_model": settings.get("image_model"),
+        "design_model": settings.get("design_model"),
         "chapter_settings": {k: settings.get(k) for k in settings.CHAPTER_LIMITS},
         "chapter_limits": settings.CHAPTER_LIMITS,
         "auto_generate": settings.get("auto_generate"),
@@ -256,6 +257,27 @@ async def set_image_model(body: ImageModelIn):
     settings.set("image_model", body.model)
     worker.wake.set()
     return {"image_model": body.model}
+
+
+@app.get("/api/design-models")
+async def design_models():
+    """Models for places and things: "auto", "" (the drawing checkpoint), or an installed one."""
+    installed = await comfy.design_models()
+    return {"options": list(installed), "auto": next(iter(installed), None)}
+
+
+@app.put("/api/design-model")
+async def set_design_model(body: ImageModelIn):
+    if body.model not in (settings.AUTO, ""):
+        try:
+            installed = await comfy.design_models()
+        except httpx.HTTPError as e:
+            raise HTTPException(503, f"ComfyUI model list unavailable: {e}") from e
+        if body.model not in installed:
+            raise HTTPException(400, "model is not installed in ComfyUI")
+    settings.set("design_model", body.model)
+    worker.wake.set()
+    return {"design_model": body.model}
 
 
 @app.get("/api/local-models")

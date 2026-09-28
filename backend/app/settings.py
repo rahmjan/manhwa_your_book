@@ -8,6 +8,7 @@ _FILE = config.DATA_DIR / "settings.json"
 CLAUDE = "claude"
 OLLAMA_PREFIX = "ollama:"
 
+AUTO = "auto"
 CLAUDE_MODELS = ("opus", "sonnet", "haiku")
 CLAUDE_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 # Chapter settings: key -> (min, max)
@@ -23,6 +24,9 @@ CHAPTER_LIMITS = {
 _settings = {"text_model": CLAUDE, "claude_model": config.CLAUDE_MODEL,
              "claude_effort": config.CLAUDE_EFFORT,
              "image_model": config.COMFY_CHECKPOINT,
+             # Model for location sheets and pictures of things: a diffusion_models file, AUTO (the
+             # best installed one) or "" (the checkpoint, from tags).
+             "design_model": AUTO,
              "bible_chapters": config.BIBLE_CHAPTERS,
              "context_chapters": config.CONTEXT_CHAPTERS,
              "next_context_chapters": config.NEXT_CONTEXT_CHAPTERS,

@@ -150,6 +150,7 @@ export interface Status {
   claude_model: string
   claude_effort: string
   image_model: string
+  design_model: string
   chapter_settings: ChapterSettings
   chapter_limits: Record<keyof ChapterSettings, [number, number]>
   auto_generate: boolean
@@ -211,6 +212,9 @@ export const api = {
   imageModels: () => req<{ options: string[] }>('/api/image-models'),
   setImageModel: (model: string) =>
     req('/api/image-model', { method: 'PUT', body: JSON.stringify({ model }) }),
+  designModels: () => req<{ options: string[]; auto: string | null }>('/api/design-models'),
+  setDesignModel: (model: string) =>
+    req('/api/design-model', { method: 'PUT', body: JSON.stringify({ model }) }),
   localModels: () => req<LocalModel[]>('/api/local-models'),
   ollamaModels: () => req<{ installed: string[]; notes: Record<string, string>; catalog: OllamaModel[] }>('/api/ollama/models'),
   downloadOllamaModel: (name: string) =>

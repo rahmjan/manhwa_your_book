@@ -77,6 +77,7 @@ export default function StatusBar() {
   const { data, refresh } = usePoll(api.status, 2000, () => true, [])
   const [models, setModels] = useState<string[]>([])
   const [imageModels, setImageModels] = useState<string[]>([])
+  const [designModels, setDesignModels] = useState<{ options: string[]; auto: string | null }>({ options: [], auto: null })
   const [claudeModels, setClaudeModels] = useState<string[]>([])
   const [catalog, setCatalog] = useState<LocalModel[]>([])
   const [ollamaCatalog, setOllamaCatalog] = useState<OllamaModel[]>([])
@@ -90,6 +91,7 @@ export default function StatusBar() {
     if (!data?.worker.comfy) return
     api.imageModels().then((r) => setImageModels(r.options),
       (e) => setError({ scope: 'drawing', message: String(e) }))
+    api.designModels().then(setDesignModels, (e) => setError({ scope: 'drawing', message: String(e) }))
   }, [data?.worker.comfy])
   useEffect(() => {
     const update = () => {
@@ -181,6 +183,17 @@ export default function StatusBar() {
             .map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
         </select>
       </label>
+      <label className="model-field">
+        Places &amp; things
+        <select className="lane" value={data.design_model} disabled={busy || !w.comfy}
+          onChange={(e) => change(() => api.setDesignModel(e.target.value), 'drawing')}>
+          <option value="auto">Automatic{designModels.auto ? ` (${modelLabel(designModels.auto)})` : ' (drawing checkpoint)'}</option>
+          <option value="">Drawing checkpoint (tags)</option>
+          {designModels.options.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
+        </select>
+      </label>
+      <p className="hint small">Location sheets and pictures of items are drawn with this model from plain
+        sentences; characters and panels use the drawing checkpoint.</p>
       </section>
       <section className="statusbar">
       <h2>Text</h2>

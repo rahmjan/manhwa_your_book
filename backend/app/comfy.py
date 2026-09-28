@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import random
+import re
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -70,6 +71,75 @@ class Control:
 
 
 @dataclass
+class Design:
+    """A diffusion model that reads plain sentences (not SDXL): places and things are drawn with it.
+
+    Tag models (Illustrious, NoobAI) don't know what "the inside of a carriage" looks like and
+    draw objects small or broken on a plain background; these models draw both as described.
+    """
+
+    unet: str  # models/diffusion_models
+    clip: str  # models/text_encoders
+    clip_type: str  # CLIPLoader type
+    vae: str
+    sampling: dict  # steps/cfg/sampler_name/scheduler
+    shift: float | None = None  # ModelSamplingAuraFlow shift, for models that need it
+
+
+# Families by file name: (text encoders, CLIPLoader type, VAEs, sampling, shift). The first installed
+# text encoder and VAE of each list are used.
+_FAMILIES = {
+    "anima": (("qwen_3_06b_base.safetensors",), "stable_diffusion", ("qwen_image_vae.safetensors",), None),
+    "z-anime": (("qwen_3_4b-fp8.safetensors", "qwen_3_4b.safetensors", "qwen_3_4b_fp8_mixed.safetensors"),
+                "lumina2", ("z_anime_ae.safetensors", "ae.safetensors"), 3.0),
+    "z_image": (("qwen_3_4b_fp8_mixed.safetensors", "qwen_3_4b.safetensors", "qwen_3_4b-fp8.safetensors"),
+                "lumina2", ("ae.safetensors", "z_anime_ae.safetensors"), 3.0),
+}
+# Distilled versions (turbo, distill) need few steps and no CFG; they ignore the negative prompt.
+DISTILLED_SAMPLING = dict(steps=10, cfg=1.0, sampler_name="euler", scheduler="simple")
+BASE_SAMPLING = {"anima": dict(steps=30, cfg=4.5, sampler_name="er_sde", scheduler="simple"),
+                 "z-anime": dict(steps=28, cfg=4.0, sampler_name="euler", scheduler="simple"),
+                 "z_image": dict(steps=28, cfg=4.0, sampler_name="euler", scheduler="simple")}
+
+
+def _family(name: str) -> str | None:
+    return next((f for f in _FAMILIES if name.lower().startswith(f)), None)
+
+
+async def design_models() -> dict[str, Design]:
+    """Installed models places and things can be drawn with: file name -> Design."""
+    unets, clips, vaes = await models("diffusion_models"), await models("text_encoders"), await models("vae")
+    out = {}
+    for name in unets:
+        if not (family := _family(name)):
+            continue
+        clip_names, clip_type, vae_names, shift = _FAMILIES[family]
+        clip = next((c for c in clip_names if c in clips), None)
+        vae = next((v for v in vae_names if v in vaes), None)
+        if clip and vae:
+            distilled = re.search(r"turbo|distill", name, re.I)
+            out[name] = Design(name, clip, clip_type, vae,
+                               dict(DISTILLED_SAMPLING if distilled else BASE_SAMPLING[family]), shift)
+    # Anima Turbo first: anime-native, small (fits 8 GB next to nothing else) and fast.
+    return dict(sorted(out.items(), key=lambda kv: (not kv[0].startswith("anima-turbo"),
+                                                     not kv[0].startswith("anima"), kv[0])))
+
+
+async def design_model() -> Design | None:
+    """The model places and things are drawn with, or None to draw them with the checkpoint."""
+    choice = settings.get("design_model")
+    if not choice:
+        return None
+    try:
+        installed = await design_models()
+    except httpx.HTTPError:
+        return None
+    if choice == settings.AUTO:
+        return next(iter(installed.values()), None)
+    return installed.get(choice)
+
+
+@dataclass
 class Job:
     positive: str
     negative: str
@@ -87,6 +157,8 @@ class Job:
     init_image: Path | None = None
     denoise: float = 1.0
     denoise_mask: Path | None = None
+    # Drawn with this model instead of the checkpoint (refs, regions, control and masks unsupported).
+    design: Design | None = None
 
 
 # Panels: DMD2 LoRA, 8 steps (~10 s). lcm washes Illustrious out; euler stays crisp.
@@ -113,7 +185,31 @@ class Graph:
         return nid
 
 
+def build_design_workflow(job: Job, uploaded: dict[Path, str]) -> dict:
+    d = job.design
+    g = Graph()
+    model = [g.add("UNETLoader", unet_name=d.unet, weight_dtype="default"), 0]
+    if d.shift:
+        model = [g.add("ModelSamplingAuraFlow", model=model, shift=d.shift), 0]
+    clip = [g.add("CLIPLoader", clip_name=d.clip, type=d.clip_type, device="default"), 0]
+    vae = [g.add("VAELoader", vae_name=d.vae), 0]
+    pos = g.add("CLIPTextEncode", text=job.positive, clip=clip)
+    neg = g.add("CLIPTextEncode", text=job.negative, clip=clip)
+    if job.init_image:
+        init = g.add("LoadImage", image=uploaded[job.init_image])
+        latent = g.add("VAEEncode", pixels=[init, 0], vae=vae)
+    else:
+        latent = g.add("EmptySD3LatentImage", width=job.width, height=job.height, batch_size=1)
+    sampler = g.add("KSampler", model=model, positive=[pos, 0], negative=[neg, 0], latent_image=[latent, 0],
+                    seed=job.seed, denoise=job.denoise, **d.sampling)
+    decoded = g.add("VAEDecode", samples=[sampler, 0], vae=vae)
+    g.add("SaveImage", images=[decoded, 0], filename_prefix="manhwa")
+    return g.nodes
+
+
 def build_workflow(job: Job, uploaded: dict[Path, str]) -> dict:
+    if job.design:
+        return build_design_workflow(job, uploaded)
     g = Graph()
     ckpt = g.add("CheckpointLoaderSimple", ckpt_name=settings.get("image_model"))
     model, clip = [ckpt, 0], [ckpt, 1]
@@ -275,7 +371,7 @@ async def render(job: Job, out: Path) -> Path:
         for p in [*paths, *extra]:
             if p not in uploaded:
                 uploaded[p] = await _upload(c, p)
-        image_model = settings.get("image_model")
+        image_model = job.design.unet if job.design else settings.get("image_model")
         entry = await _execute(c, build_workflow(job, uploaded), "steps", f"image:{image_model}")
         images = [img for node in entry["outputs"].values() for img in node.get("images", [])]
         img = images[0]

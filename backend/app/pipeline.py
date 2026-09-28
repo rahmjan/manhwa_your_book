@@ -420,6 +420,11 @@ def _join(*parts: str) -> str:
     return ", ".join(p.strip(" ,") for p in parts if p and p.strip(" ,"))
 
 
+def _tags_once(*parts: str) -> str:
+    """Tags of all parts, each once."""
+    return ", ".join(dict.fromkeys(t for p in parts for t in _split(p or "")))
+
+
 def model_tags() -> tuple[str, str]:
     """(positive, negative) tags the current image model expects."""
     name = settings.get("image_model").lower()
@@ -577,27 +582,89 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
             return True
         log.info("draw location sheet %s", key)
         doing(f"drawing {key}")
-        await comfy.render(set_job(series, key), path)
+        await comfy.render(set_job(series, key, await comfy.design_model()), path)
         return True
     return False
 
 
-def set_job(series: Series, key: str) -> comfy.Job:
+def set_job(series: Series, key: str, design: comfy.Design | None = None) -> comfy.Job:
     loc, lighting = bible_mod.sets(series.bible)[key]
     style = series.bible.get("style", {})
     model_positive, model_negative = model_tags()
     things = place_entries(series.bible, loc.get("entries") or [])
     world, world_negative = setting(style, loc)
     theme = themes.get(series.theme)
+    seed = versions.seed(set_path(series.id, key), f"{series.id}:{key}")
+    if design:
+        return comfy.Job(positive=design_set_prompt(series.bible, theme, loc, lighting),
+                         negative=_join(DESIGN_NEGATIVE, world_negative, "people, person, 1girl, 1boy"),
+                         width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, design=design)
     return comfy.Job(
         positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
                        world, SET_FRAMING,
                        place_tags(loc, "establishing"), entry_tags(series.bible, things), lighting.get("tags", "")),
         negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE,
                        VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else ""),
-        width=SET_SIZE[0], height=SET_SIZE[1], seed=versions.seed(set_path(series.id, key), f"{series.id}:{key}"),
-        sampling=comfy.QUALITY_SAMPLING,
+        width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, sampling=comfy.QUALITY_SAMPLING,
     )
+
+
+# ---- Places and things in sentences (comfy.Design models) --------------------------------
+# These models read plain sentences as well as tags: a place or thing is described by its name and
+# tags, which the bible already has, in a sentence that says what the picture is.
+
+DESIGN_QUALITY = "masterpiece, best quality, score_7, safe"
+DESIGN_NEGATIVE = ("worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, "
+                   "text, watermark, signature")
+
+
+def _place_world(style: dict, loc: dict) -> str:
+    """The world a place is in, in words ("medieval, european fantasy"), without clothes."""
+    world = setting(style, loc)[0]
+    return ", ".join(t for t in _split(world) if not re.search(r"\b(?:clothes|clothing)\b", t, re.I))
+
+
+def design_set_prompt(bible: dict, theme: themes.Theme, loc: dict, lighting: dict) -> str:
+    style = bible.get("style", {})
+    name = loc.get("name") or loc["id"].replace("_", " ")
+    if vehicle_inside(loc):
+        # The vehicle's name is what these models need: "the inside of a carriage" draws one.
+        vehicle = (_VEHICLE.search(f"{loc['id'].replace('_', ' ')} {name}") or _VEHICLE.search(loc.get("tags", "")))
+        what = f"The cramped inside of a {vehicle.group(0).lower()}, seen from inside"
+    else:
+        what = f"{name}, the place itself"
+    world = _place_world(style, loc)
+    things = entry_tags(bible, place_entries(bible, loc.get("entries") or []))
+    return (f"{_tags_once(DESIGN_QUALITY, 'no humans, scenery', without_person_detail(style.get('positive_prefix', '')), theme.positive)}.\n"
+            f"{what}{f' ({world})' if world else ''}, as an empty background with no people: "
+            f"{_join(place_tags(loc, 'establishing'), things)}. "
+            f"Light: {lighting.get('tags', '')}.")
+
+
+def _plain_word(tags: str) -> str:
+    """The first tag, the model's plain word for a thing ("ring", "sword")."""
+    return next(iter(_split(tags)), "thing")
+
+
+def design_entry_prompt(bible: dict, category: str, entry: dict) -> tuple[str, str]:
+    """(positive, negative) for a picture of a thing: one of it, whole, on a plain background."""
+    style = bible.get("style", {})
+    tags = _join(entry_tags(bible, entry.get("parts") or []), entry.get("tags", ""))
+    word = _plain_word(entry.get("tags", ""))
+    # Quoted words ('Medicine' Bottle) get written into the picture as a caption.
+    name = re.sub(r"[\"'‘’“”]", "", entry.get("name") or entry["id"].replace("_", " "))
+    rendering = without_person_detail(style.get("positive_prefix", ""))
+    if bible_mod.is_overlay(category, entry):
+        return (f"{_tags_once(DESIGN_QUALITY, 'no humans, glowing, simple background, black background', rendering)}.\n"
+                f"One flat {word} ({name}) seen straight on, glowing on a plain black background: {tags}. "
+                f"Nothing else in the picture.",
+                _join(DESIGN_NEGATIVE, "white background, gradient background, people, floor, shadow"))
+    world = plain_era(setting(style)[0])
+    return (f"{_tags_once(DESIGN_QUALITY, 'no humans, still life, simple background, white background', rendering)}.\n"
+            f"One single {word} only ({name}){f', {world}' if world else ''}: {tags}. "
+            f"The whole {word} is centered and fully in view, on a plain white background, nothing else in the picture.",
+            _join(DESIGN_NEGATIVE, "people, hands, multiple views, two, pair, collection",
+                  unasked(FANCY_NEGATIVE, tags)))
 
 
 def set_start(plate, width: int, height: int):
@@ -618,6 +685,10 @@ def set_start(plate, width: int, height: int):
 # show them. Each picture's prompt carries the tags of its parts. An ability or other entry without
 # a look of its own (a sword style, a breathing method) gets none: see bible_mod.has_picture.
 
+# Kinds a comfy.Design model draws when one is installed: one thing on a plain background. Figures,
+# creatures and abilities in use stay with the checkpoint: their sheets are laid out for the
+# character references (OpenPose, IP-Adapter), which only SDXL has.
+DESIGN_KINDS = ("object", "single")
 ENTRY_SHEET = {"items": "object", "materials": "object", "monsters": "creature", "animals": "creature",
                "races": "figure", "factions": "figure", "abilities": "in_use", "others": "single"}
 # One object, painted inside a box (sheets.OBJECT_COMPACT) or a band a long weapon fits: views of
@@ -732,6 +803,14 @@ async def draw_next_entry(series: Series, ids: list[str], doing=_quiet) -> bool:
         if path.exists() or not bible_mod.has_picture(category, e):
             continue
         kind = ENTRY_SHEET.get(category, "single")
+        if kind in DESIGN_KINDS and (design := await comfy.design_model()):
+            positive, negative = design_entry_prompt(bible, category, e)
+            log.info("draw %s picture %s with %s", category, eid, design.unet)
+            doing(f"drawing {eid}")
+            await comfy.render(comfy.Job(positive=positive, negative=negative, width=sheets.OBJECT_SIZE[0],
+                                         height=sheets.OBJECT_SIZE[1], design=design,
+                                         seed=versions.seed(path, f"{series.id}:{category}:{eid}")), path)
+            return True
         # The entry's own tags last: parts set up what it is made of, it says what it is.
         tags = _join(entry_tags(bible, e.get("parts") or []), e.get("tags", ""))
         prefix = _join(style.get("positive_prefix", ""), model_positive, world)

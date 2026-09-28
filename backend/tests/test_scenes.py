@@ -207,3 +207,55 @@ def test_overlay_pictures_glow(monkeypatch):
 
     asyncio.run(draw_all())
     assert "glowing" in drawn["window"].positive and "glowing" not in drawn["seal"].positive
+
+
+ANIMA = comfy.Design("anima-turbo-v1.1.safetensors", "qwen_3_06b_base.safetensors", "stable_diffusion",
+                     "qwen_image_vae.safetensors", dict(comfy.DISTILLED_SAMPLING))
+
+
+def test_design_model_draws_things_and_places_in_sentences(monkeypatch):
+    """With a design model, objects and overlays are described in sentences and drawn with it;
+    figures and abilities in use stay with the checkpoint (their sheets feed the references)."""
+    drawn = {}
+
+    async def fake_render(job, out):
+        drawn[out.stem] = job
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height)).save(out)
+
+    async def design_model():
+        return ANIMA
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    monkeypatch.setattr(comfy, "design_model", design_model)
+    bible = _bible()
+    bible["items"] = [{"id": "bottle", "name": "Bessita's 'Medicine' Bottle", "tags": "bottle, cork stopper"}]
+    bible["others"] = [{"id": "window", "name": "Window", "tags": "blue system window", "overlay": True}]
+    bible["abilities"] = [{"id": "vision", "name": "Vision", "tags": "blue wireframe", "owner": "leylin",
+                           "picture": True}]
+    bible["locations"] = [{"id": "carriage_interior", "name": "Carriage Interior",
+                           "tags": "indoors, small wooden room, benches", "lightings": [{"id": "day", "tags": "sunlight"}]}]
+    series = Series(id=82, title="t", start_url="u", bible=bible)
+
+    async def draw_all():
+        while await pipeline.draw_next_entry(series, ["bottle", "window", "vision"]):
+            pass
+        while await pipeline.draw_next_set(series, ["carriage_interior/day"]):
+            pass
+
+    asyncio.run(draw_all())
+    bottle, window, vision, place = drawn["bottle"], drawn["window"], drawn["vision"], drawn["day"]
+    assert bottle.design is ANIMA and window.design is ANIMA and place.design is ANIMA
+    assert vision.design is None  # drawn with its owner's face reference
+    assert "One single bottle only (Bessitas Medicine Bottle)" in bottle.positive
+    assert "black background" in window.positive
+    assert "inside of a carriage" in place.positive and "sunlight" in place.positive
+
+
+def test_design_workflow():
+    job = comfy.Job(positive="p", negative="n", width=1216, height=832, seed=1, design=ANIMA)
+    nodes = comfy.build_workflow(job, {})
+    kinds = [n["class_type"] for n in nodes.values()]
+    assert kinds[:3] == ["UNETLoader", "CLIPLoader", "VAELoader"] and "CheckpointLoaderSimple" not in kinds
+    sampler = next(n for n in nodes.values() if n["class_type"] == "KSampler")["inputs"]
+    assert sampler["steps"] == 10 and sampler["cfg"] == 1.0
