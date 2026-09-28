@@ -1033,6 +1033,8 @@ REGION_STRENGTH = 0.5
 
 
 CLOSE_SHOTS = ("close-up", "extreme close-up")
+# A face filling a tall panel is otherwise drawn as a grid of faces or a strip of shots.
+CLOSE_FRAMING = {"close-up": "portrait, upper body", "extreme close-up": "portrait"}
 
 
 def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
@@ -1114,7 +1116,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     # Everyone is in the main prompt, which sets up the composition (regions alone lose a person
     # from a two-shot). With more than one person, each also gets their own region, where their
     # tags outweigh everyone else's, so hair, clothes and sex bleed far less.
-    parts = [prefix, counts, art]
+    parts = [prefix, counts, CLOSE_FRAMING.get(shot, "") if cast else "", art]
     for m, person in zip(panel_people(panel), persons):
         side = "" if len(persons) == 1 else f"{m.get('position', 'center')} side, "
         parts.append(f"({side}{_without_counts(person) if counts else person})")

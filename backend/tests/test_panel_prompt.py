@@ -204,6 +204,7 @@ def test_close_ups_get_no_body_reference(tmp_path, monkeypatch):
         job = _job({"shot": shot, "location": "carriage", "art_prompt": shot,
                     "cast": [{"look": "leylin_v1", "position": "center", "pose": "thinking"}]})
         assert len(job.refs) == n_refs and job.refs[0].face
+        assert ("portrait, upper body" in job.positive) == (shot == "close-up")
 
 
 def test_panels_without_cast_can_be_drawn_with_the_design_model():
