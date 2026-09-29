@@ -1524,6 +1524,30 @@ def collage(path, margin: float = 0.06, step: int = 20, cover: float = 0.8) -> b
     return False
 
 
+def extra_faces(panel: dict, path) -> bool:
+    """True when a panel shows more faces than people: the same person twice, or a collage of
+    shots of them (tall panels only; a wide shot may have people in the background)."""
+    people = len(panel.get("cast", [])) + len(panel.get("extras") or [])
+    if not people or panel.get("creatures"):
+        return False
+    with Image.open(path) as im:
+        faces = [f for f in lettering.detect_faces(im) if f[2] >= im.width * 0.12]
+    return len(faces) > people
+
+
+def panel_faults(panel: dict, path) -> list[str]:
+    """What makes a drawn panel unusable, so it is drawn again. Wide shots are not checked: a
+    horizon crosses them and people stand in the background."""
+    if panel.get("shot") in ("establishing", "wide"):
+        return []
+    faults = []
+    if collage(path):
+        faults.append("a collage")
+    if extra_faces(panel, path):
+        faults.append("more faces than people")
+    return faults
+
+
 def panel_path(ch: Chapter, i: int):
     return config.chapter_dir(ch.series_id, ch.number) / "panels" / f"{i:03d}.png"
 
@@ -1547,12 +1571,11 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
         job = jobs[i] or panel_job(series, ch, i)
         if not jobs[i] and _needs_layout(panels[i]) and layout_path(ch, i).exists():
             job.init_image, job.denoise = layout_path(ch, i), LAYOUT_DENOISE
-        shot = panels[i].get("shot", "")
         for attempt in range(PANEL_ATTEMPTS):
             await comfy.render(job, panel_path(ch, i))
-            if shot in ("establishing", "wide") or not collage(panel_path(ch, i)):
+            if not (faults := panel_faults(panels[i], panel_path(ch, i))):
                 break
-            log.info("s%s ch%s panel %d is a collage; drawing it again", series.id, ch.number, i + 1)
+            log.info("s%s ch%s panel %d: %s; drawing it again", series.id, ch.number, i + 1, ", ".join(faults))
             job.seed += 1
         if len(missing) > 1:
             return

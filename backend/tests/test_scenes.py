@@ -420,3 +420,14 @@ def test_panels_follow_the_earlier_panels_of_their_scene(monkeypatch):
     refs = pipeline.panel_job(series, ch, 2).refs
     assert [r.images for r in refs if not r.face] == [[pipeline.panel_path(ch, 0)]]
     assert refs[-1].weight == pipeline.CONTINUITY_WEIGHT
+
+
+def test_panels_with_more_faces_than_people_are_drawn_again(monkeypatch, tmp_path):
+    from app import lettering
+    path = tmp_path / "p.png"
+    Image.new("RGB", (832, 1216), (90, 90, 90)).save(path)
+    monkeypatch.setattr(lettering, "detect_faces", lambda im: [(0, 0, 200, 200), (300, 300, 200, 200), (0, 0, 40, 40)])
+    solo = {"shot": "close-up", "cast": [{"look": "a"}]}
+    assert pipeline.panel_faults(solo, path) == ["more faces than people"]  # the small one doesn't count
+    assert not pipeline.panel_faults({**solo, "extras": [{"tags": "1girl"}]}, path)
+    assert not pipeline.panel_faults({**solo, "shot": "wide"}, path)
