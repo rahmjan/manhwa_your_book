@@ -16,7 +16,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
 # COCO-18 keypoints, the order OpenPose ControlNets are trained on.
 (NOSE, NECK, R_SHOULDER, R_ELBOW, R_WRIST, L_SHOULDER, L_ELBOW, L_WRIST, R_HIP, R_KNEE, R_ANKLE,
@@ -158,6 +158,56 @@ def face_init(body: Path, out: Path) -> Path:
     return out
 
 
+def _head_boxes() -> list[tuple[int, int, tuple[int, int, int, int]]]:
+    """(face view, body view, box in the body sheet) for each face view cut from a body view: the
+    body-sheet region face_init enlarged into that face cell."""
+    fw, bw = FACE.cell_width, BODY.cell_width
+    out = []
+    for i, (fpose, source) in enumerate(zip(FACE.poses, FACE_SOURCES)):
+        if FACE.views[i] != source:  # the three-quarter view is turned: it has no place on the body
+            continue
+        j = BODY.views.index(source)
+        nose_x, nose_y = (j + BODY.poses[j][NOSE][0]) * bw, BODY.poses[j][NOSE][1] * BODY.height
+        left = nose_x - fpose[NOSE][0] * fw / FACE_ZOOM
+        top = nose_y - fpose[NOSE][1] * FACE.height / FACE_ZOOM
+        out.append((i, j, (round(left), round(top), round(left + fw / FACE_ZOOM), round(top + FACE.height / FACE_ZOOM))))
+    return out
+
+
+# The head in a face cell (fractions of the cell), around hair and face down to the chin: center y,
+# radius x, radius y. Centered on the head's keypoints.
+_HEAD_ELLIPSE = (0.33, 0.28, 0.26)
+
+
+def heads_to_body(body: Path, face: Path, out: Path) -> Path:
+    """The body sheet with the face sheet's front and side heads shrunk back onto it (the reverse of
+    face_init), so the whole figure has the face drawn for the face sheet: the body sheet's own
+    small heads come out as someone else. Only the head is pasted, not the face sheet's background
+    around it; a repaint to blend it in smeared the small faces, a soft edge is enough."""
+    fw = FACE.cell_width
+    with Image.open(body) as b, Image.open(face) as f:
+        canvas, face_im = b.convert("RGB"), f.convert("RGB")
+    for i, _, box in _head_boxes():
+        w, h = box[2] - box[0], box[3] - box[1]
+        cell = face_im.crop((i * fw, 0, (i + 1) * fw, FACE.height)).resize((w, h), Image.Resampling.LANCZOS)
+        pose = FACE.poses[i]
+        cx = sum(pose[k][0] for k in _HEAD if k in pose) / sum(k in pose for k in _HEAD)
+        cy, rx, ry = _HEAD_ELLIPSE
+        head = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(head).ellipse((round((cx - rx) * w), round((cy - ry) * h),
+                                      round((cx + rx) * w), round((cy + ry) * h)), fill=255)
+        # What differs from the face sheet's background (its color at the cell's top corners).
+        a = np.asarray(cell, np.float32)
+        bg = np.median(np.concatenate([a[:6, :6].reshape(-1, 3), a[:6, -6:].reshape(-1, 3)]), axis=0)
+        drawn = Image.fromarray(((np.abs(a - bg).max(axis=2) > 24) * 255).astype(np.uint8))
+        drawn = drawn.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(3))
+        mask = ImageChops.multiply(head, drawn).filter(ImageFilter.GaussianBlur(max(1.0, w / 120)))
+        canvas.paste(cell, box[:2], mask)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out)
+    return out
+
+
 def draw_pose(sheet: Sheet, out_dir: Path) -> Path:
     """The sheet's OpenPose skeletons (one per view) on black, like controlnet_aux renders them."""
     out = out_dir / f"pose_{sheet.width}x{sheet.height}_{zlib.crc32(repr(sheet.poses).encode()):08x}.png"
@@ -217,14 +267,20 @@ def draw_box_mask(width: int, height: int, box: tuple[float, float, float, float
     return out
 
 
-def draw_strengths(sheet: Sheet, strengths: tuple[float, ...], out_dir: Path) -> Path:
-    """Per-view repaint strength (0..1 as gray levels), for Differential Diffusion."""
-    out = out_dir / f"strength_{sheet.width}x{sheet.height}_{'_'.join(map(str, strengths))}.png"
+def draw_strengths(sheet: Sheet, strengths: tuple[float, ...], out_dir: Path,
+                   below: tuple[float, ...] | None = None, from_y: float = 0.62) -> Path:
+    """Per-view repaint strength (0..1 as gray levels), for Differential Diffusion; `below`: the
+    strength per view under `from_y` (a face sheet's clothes, repainted less than the heads)."""
+    below = below or strengths
+    out = out_dir / (f"strength_{sheet.width}x{sheet.height}_{'_'.join(map(str, strengths))}"
+                     f"{'' if below == strengths else '_' + '_'.join(map(str, below)) + f'_{from_y}'}.png")
     if out.exists():
         return out
     mask = Image.new("L", (sheet.width, sheet.height), 0)
-    for i, strength in enumerate(strengths):
-        mask.paste(round(255 * strength), (i * sheet.cell_width, 0, (i + 1) * sheet.cell_width, sheet.height))
+    split = round(from_y * sheet.height)
+    for i, (strength, lower) in enumerate(zip(strengths, below)):
+        mask.paste(round(255 * strength), (i * sheet.cell_width, 0, (i + 1) * sheet.cell_width, split))
+        mask.paste(round(255 * lower), (i * sheet.cell_width, split, (i + 1) * sheet.cell_width, sheet.height))
     out.parent.mkdir(parents=True, exist_ok=True)
     mask.filter(ImageFilter.GaussianBlur(sheet.cell_width / 16)).save(out)
     return out

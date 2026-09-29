@@ -362,6 +362,9 @@ OPENPOSE_STRENGTH, OPENPOSE_END = 1.0, 0.9
 # detailed face, little enough to keep hair, outfit and colors. The three-quarter view starts
 # from the front head and needs more to turn.
 FACE_DENOISE = (0.65, 0.85, 0.65)
+# Below the neck the face sheet keeps the body sheet's clothes: repainted as strongly as the heads,
+# the collar, vest and trim changed from one sheet to the other. The turned view needs more.
+FACE_TORSO_DENOISE = (0.4, 0.6, 0.4)
 # Extra tags some checkpoints are trained with (matched against the checkpoint file name).
 MODEL_TAGS = {
     "noobai": ("newest, safe", "nsfw, old, early, furry, anthro, mammal"),
@@ -403,9 +406,25 @@ def modest(tags: str) -> str:
 
 
 def look_tags(char: dict, look: dict) -> str:
-    """A look's appearance and worn outfit as prompt tags (modest for a minor)."""
-    tags = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")))
+    """A look's appearance and worn outfit as prompt tags (modest for a minor), without jewelry."""
+    tags = _join(appearance(look.get("appearance_tags", "")), without_jewelry(worn_only(look.get("outfit_tags", ""))))
     return modest(tags) if is_minor(char) else tags
+
+
+# Small jewelry is drawn differently in every picture (a ring on a cord became a chain, a medallion,
+# a collar): it is left out of sheets and panels, and drawn only in panels that show it (its entry).
+_JEWELRY = re.compile(r"\b(?:necklaces?|pendants?|amulets?|lockets?|medallions?|chains?|rings?|bracelets?|"
+                      r"brooch(?:es)?|chokers?|signet|jewel(?:ry|lery)|bangles?|anklets?)\b", re.I)
+JEWELRY_NEGATIVE = "necklace, pendant, medallion, chain necklace, jewelry, choker, headband, hairband, circlet"
+
+
+def without_jewelry(tags: str) -> str:
+    return ", ".join(t for t in _split(tags) if not _JEWELRY.search(t))
+
+
+def is_jewelry(entry: dict) -> bool:
+    """True for an item that is a piece of jewelry: what its first tag (its plain word) says."""
+    return bool(_JEWELRY.search(next(iter(_split(entry.get("tags", ""))), "")))
 
 
 def worn_only(tags: str) -> str:
@@ -514,7 +533,8 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
         # The outfit (worn items only) keeps the collar and era right in the portraits too.
         person = _join(look_tags(char, look), worn_entry_tags(series.bible, look.get("entries") or []))
         look_negative = _join(negative, sex_negative([_person(look.get("appearance_tags", ""), char.get("gender", ""))],
-                                                     person), MINOR_NEGATIVE if is_minor(char) else "")
+                                                     person), MINOR_NEGATIVE if is_minor(char) else "",
+                              unasked(JEWELRY_NEGATIVE, person))
         if not body.exists():
             refs = []
             for eid in look_entries(series.bible, look.get("entries") or []):
@@ -535,6 +555,8 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
                 sampling=comfy.QUALITY_SAMPLING, control=await _openpose(sheets.BODY),
                 canvas_mask=sheets.draw_mask(sheets.BODY, config.DATA_DIR / "poses"),
             ), body)
+            if face.exists() and sheets.is_sheet(face, sheets.FACE):
+                sheets.heads_to_body(body, face, body)  # a body redrawn for a face that is kept
             return True
         if not face.exists():
             log.info("draw face sheet %s", lid)
@@ -549,12 +571,17 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
                 job.init_image = sheets.face_init(body, face.parent / "views" / "init_face.png")
                 job.denoise = max(FACE_DENOISE)
                 job.denoise_mask = sheets.draw_strengths(
-                    sheets.FACE, tuple(d / job.denoise for d in FACE_DENOISE), config.DATA_DIR / "poses")
-            else:  # a body drawn before sheets existed
-                job.canvas_mask = sheets.draw_mask(sheets.FACE, config.DATA_DIR / "poses")
+                    sheets.FACE, tuple(d / job.denoise for d in FACE_DENOISE), config.DATA_DIR / "poses",
+                    below=tuple(d / job.denoise for d in FACE_TORSO_DENOISE))
+                await comfy.render(job, face)
+                # And the face's heads back onto the body: its small heads came out as someone else.
+                sheets.heads_to_body(body, face, body)
+                return True
+            job.canvas_mask = sheets.draw_mask(sheets.FACE, config.DATA_DIR / "poses")  # a body from before sheets
             await comfy.render(job, face)
             return True
     return False
+
 
 
 # ---- GPU: location sheets ---------------------------------------------------------------
@@ -872,7 +899,8 @@ def entry_tags(bible: dict, ids: list[str]) -> str:
 
 def look_entries(bible: dict, ids: list[str]) -> list[str]:
     """The entries a person is drawn with: their race and worn items. An item that would end up in
-    the hands is left out with its parts (it comes from the pose instead). A faction only brings its
+    the hands is left out with its parts (it comes from the pose instead), and so is jewelry (see
+    without_jewelry). A faction only brings its
     race: its colors and uniform would override the look's own outfit, which already says what the
     person wears."""
     known = bible_mod.entries(bible)
@@ -882,7 +910,7 @@ def look_entries(bible: dict, ids: list[str]) -> list[str]:
             continue
         if known[eid][0] == "factions":
             out += [pid for pid in bible_mod.smallest_first(bible, [eid]) if known[pid][0] == "races"]
-        elif not _HELD_ITEM.search(known[eid][1].get("tags", "")):
+        elif not _HELD_ITEM.search(known[eid][1].get("tags", "")) and not is_jewelry(known[eid][1]):
             out.append(eid)
     return list(dict.fromkeys(out))
 
@@ -1305,7 +1333,8 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
                        VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else "",
                        "" if creatures else unasked(extra_people_negative(people), positive),
                        MINOR_NEGATIVE if any(is_minor(known[m["look"]][0]) for m in cast) else "",
-                       sex_negative(people, _join(positive, *persons))),
+                       sex_negative(people, _join(positive, *persons)),
+                       unasked(JEWELRY_NEGATIVE, _join(positive, *persons)) if cast else ""),
         width=w, height=h,
         seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
         refs=refs, regions=regions,

@@ -256,3 +256,14 @@ def test_minors_are_never_sexualized():
     assert "long sleeves" in job.positive and "hand on hip" in job.positive and "cleavage" in job.negative
     assert pipeline.is_minor({"age": "13-14"}) and pipeline.is_minor({"age": "about 14"})
     assert not pipeline.is_minor({"age": "about 45"}) and not pipeline.is_minor({"age": ""})
+
+
+def test_jewelry_is_left_out_unless_the_panel_shows_it():
+    bible = {"characters": [{"id": "l", "name": "L", "gender": "male", "looks": [
+        {"id": "l_v1", "appearance_tags": "1boy", "outfit_tags": "tunic, ring on cord necklace, earrings",
+         "entries": ["ring"]}]}],
+        "items": [{"id": "ring", "name": "Ring", "tags": "ring, black metal band, hung on cord"}]}
+    char, look = bible["characters"][0], bible["characters"][0]["looks"][0]
+    assert pipeline.look_tags(char, look) == "1boy, tunic, earrings"
+    assert pipeline.look_entries(bible, ["ring"]) == []
+    assert not pipeline.without_jewelry("silver chain necklace, pendant")

@@ -57,3 +57,24 @@ def test_face_init_is_cut_from_the_body_sheet(tmp_path):
     assert init.size == (sheets.FACE.width, sheets.FACE.height)
     fx, fy = sheets.FACE.poses[0][sheets.NOSE]
     assert init.getpixel((int(fx * sheets.FACE.cell_width), int(fy * sheets.FACE.height)))[:3] == (255, 0, 0)
+
+
+def test_the_face_sheets_heads_go_back_onto_the_body(tmp_path):
+    """The reverse of face_init: a head painted in a face cell lands on the body view it came from."""
+    body = tmp_path / "body.png"
+    Image.new("RGB", (sheets.BODY.width, sheets.BODY.height), (128, 128, 128)).save(body)
+    face = Image.new("RGB", (sheets.FACE.width, sheets.FACE.height), (150, 150, 150))  # its own background
+    fw = sheets.FACE.cell_width
+    for i in range(3):
+        nx, ny = sheets.FACE.poses[i][sheets.NOSE]
+        face.paste((200, 30, 30), (int((i + nx) * fw) - 40, int(ny * sheets.FACE.height) - 40,
+                                   int((i + nx) * fw) + 40, int(ny * sheets.FACE.height) + 40))
+    face.save(tmp_path / "face.png")
+    out = sheets.heads_to_body(body, tmp_path / "face.png", tmp_path / "out.png")
+    im = Image.open(out)
+    bw = sheets.BODY.cell_width
+    for j, view in enumerate(sheets.BODY.views):
+        nx, ny = sheets.BODY.poses[j][sheets.NOSE] if sheets.NOSE in sheets.BODY.poses[j] else (0.5, 0.14)
+        pixel = im.getpixel((int((j + nx) * bw), int(ny * sheets.BODY.height)))
+        assert (pixel[0] > 180) == (view != "back"), view  # front and side get a face; the back doesn't
+    assert im.getpixel((5, 5)) == (128, 128, 128)  # the face sheet's background is not pasted

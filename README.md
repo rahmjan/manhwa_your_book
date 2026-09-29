@@ -56,7 +56,7 @@ chapter you're reading plus the **next 3** generated, and remembers your positio
    Any SDXL anime checkpoint works (choose it in the Drawing card); NoobAI-XL is an Illustrious
    fine-tune and the OpenPose ControlNet above is trained for it. The ControlNet holds every
    character sheet to the same layout (face: front, three-quarter, side; body: front, side,
-   back); without it the sheets are drawn from the prompt alone.
+   back); without it the sheets are drawn from the prompt alone. The body sheet is drawn first; the face sheet repaints its heads enlarged (the clothes below the neck only lightly, so both sheets wear the same outfit), and the finished heads are shrunk back onto the body sheet, so the full figure has that face. Small jewelry (a ring on a cord, a pendant, a chain) is drawn differently in every picture, so it is left out of sheets and panels and negated there; a panel that shows the item (its entry) still draws it.
 4. Optional Ollama text generation: install [Ollama](https://ollama.com/download) and
    run `ollama serve`. In the Text card, choose **Ollama**, then download
    `qwen3.5:2b`, `qwen3.5:4b`, `qwen3.5:9b` (best quality; needs ~7 GB VRAM) or
