@@ -805,6 +805,18 @@ def entries_needed(series: Series, chapters: list[Chapter]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def members_sex(bible: dict, entry_id: str) -> str | None:
+    """"boy" or "girl" when most characters whose looks show this entry (a faction's members, a
+    race's people) are; a figure drawn without a sex tag is drawn as a girl."""
+    people = [_person(look.get("appearance_tags", ""), char.get("gender", ""))
+              for char, look in bible_mod.looks(bible).values() if entry_id in (look.get("entries") or [])]
+    people = [p for p in people if p]
+    if not people:
+        return None
+    top = max(set(people), key=people.count)
+    return top if people.count(top) * 2 > len(people) else None
+
+
 def ability_user(bible: dict, entry: dict) -> tuple[str, str | None]:
     """Who an ability's picture shows using it: (tags, look id) of its owner as they look now, or
     ("", None) for anyone."""
@@ -843,7 +855,7 @@ async def draw_next_entry(series: Series, ids: list[str], doing=_quiet) -> bool:
         prefix = _join(style.get("positive_prefix", ""), model_positive, world)
         negative = _join(style.get("negative", ""), model_negative, world_negative)
         if kind == "figure":
-            sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(_person(tags) or "", "")
+            sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(_person(tags) or members_sex(bible, eid) or "", "")
             job = comfy.Job(
                 positive=_join(prefix, sex, BODY_FRAMING, worn_only(tags)), negative=_join(negative, REF_NEGATIVE),
                 width=sheets.BODY.width, height=sheets.BODY.height, control=await _openpose(sheets.BODY),

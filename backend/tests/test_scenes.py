@@ -302,3 +302,15 @@ def test_collages_are_recognised(tmp_path):
     d.rectangle((0, 202, 300, 400), fill=(200, 180, 160))
     im.save(split)
     assert not pipeline.collage(one) and pipeline.collage(split)
+
+
+def test_faction_figures_take_their_members_sex():
+    bible = {"characters": [
+        {"id": "a", "gender": "male", "looks": [{"id": "a_v1", "appearance_tags": "1boy", "entries": ["guard"]}]},
+        {"id": "b", "gender": "male", "looks": [{"id": "b_v1", "appearance_tags": "1boy", "entries": ["guard"]}]},
+        {"id": "c", "gender": "female", "looks": [{"id": "c_v1", "appearance_tags": "1girl", "entries": ["guild"]}]},
+        {"id": "d", "gender": "male", "looks": [{"id": "d_v1", "appearance_tags": "1boy", "entries": ["guild"]}]},
+    ]}
+    assert pipeline.members_sex(bible, "guard") == "boy"
+    assert pipeline.members_sex(bible, "guild") is None  # no majority
+    assert pipeline.members_sex(bible, "nobody") is None
