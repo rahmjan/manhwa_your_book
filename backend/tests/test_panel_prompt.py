@@ -229,3 +229,12 @@ def test_panels_without_cast_can_be_drawn_with_the_design_model():
 def test_close_up_light_leaves_out_where_it_comes_from():
     assert pipeline.light_only("evening, golden sunset light through plank gaps, dust in the air") == (
         "evening, golden sunset light, dust in the air")
+
+
+def test_solo_panels_negate_a_second_person():
+    solo = _job({"shot": "close-up", "location": "carriage", "art_prompt": "x",
+                 "cast": [{"look": "leylin_v1", "position": "center", "pose": "smiling"}]})
+    two = _job({"shot": "medium", "location": "carriage", "art_prompt": "x",
+                "cast": [{"look": "leylin_v1", "position": "left", "pose": "a"},
+                         {"look": "george_v1", "position": "right", "pose": "b"}]})
+    assert "multiple boys" in solo.negative and "multiple boys" not in two.negative

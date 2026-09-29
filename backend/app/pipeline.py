@@ -1102,6 +1102,10 @@ def light_only(tags: str) -> str:
 CLOSE_FRAMING = {"close-up": "portrait, upper body", "extreme close-up": "portrait"}
 
 
+# One person drawn: the same person twice (or a grid of them) is the checkpoint's commonest mistake.
+SOLO_NEGATIVE = {"boy": "2boys, multiple boys, clone", "girl": "2girls, multiple girls, clone"}
+
+
 def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     bible = series.bible
     panel = ch.script["panels"][i]
@@ -1198,6 +1202,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         positive=positive,
         negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, PANEL_NEGATIVE,
                        VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else "",
+                       SOLO_NEGATIVE.get(people[0] or "", "") if len(people) == 1 and not creatures else "",
                        sex_negative(people, _join(positive, *persons))),
         width=w, height=h,
         seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
