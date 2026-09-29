@@ -1275,10 +1275,13 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
     panels = ch.script["panels"]
     missing = [i for i in range(len(panels)) if not panel_path(ch, i).exists()]
     if missing:
-        i = missing[0]
-        log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
         design = await comfy.design_model()
-        job = design and design_panel_job(series, ch, i, design) or panel_job(series, ch, i)
+        # Panels the design model draws come first, together: switching models on every other
+        # panel reloads them each time.
+        jobs = {i: design and design_panel_job(series, ch, i, design) for i in missing}
+        i = next((i for i in missing if jobs[i]), missing[0])
+        log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
+        job = jobs[i] or panel_job(series, ch, i)
         shot = panels[i].get("shot", "")
         for attempt in range(PANEL_ATTEMPTS):
             await comfy.render(job, panel_path(ch, i))
