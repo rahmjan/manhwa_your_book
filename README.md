@@ -92,7 +92,7 @@ Scripts split each chapter into scenes: one place in one light (e.g. `caravan_ca
 light's tags, and each location + lighting is drawn once, empty, as a **location sheet**
 (listed under Locations on the series page, with Regenerate and earlier versions). Panels use
 it as their background reference, and wide shots are painted over it, so a place looks the same
-in every panel and chapter that uses it. Scripts written before scenes are drawn as before.
+in every panel and chapter that uses it. A place's other lightings are its brightest sheet repainted (graded darker and bluer for night, warmer for sunset or candlelight, then redrawn at 0.55), so the camp at night is the camp at sunset with the fire lit; that is also why a place's brightest lighting is drawn first. Scripts written before scenes are drawn as before.
 With a **Places & things** model installed (see Setup), location sheets are drawn with it from the
 place's name and tags in a sentence; the inside of a vehicle is described as such ("the cramped
 inside of a carriage, seen from inside"), while panels there leave the vehicle's name out, since

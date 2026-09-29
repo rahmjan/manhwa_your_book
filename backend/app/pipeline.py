@@ -599,9 +599,16 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
         path = set_path(series.id, key)
         if path.exists() or key not in known:
             continue
-        loc, _ = known[key]
+        loc, lighting = known[key]
         if await draw_next_entry(series, place_entries(series.bible, loc.get("entries") or []), doing):
             return True
+        if not set_base(series, key):
+            # A place's other lightings are repainted from its first sheet, and darkening a picture
+            # works where brightening one doesn't: the brightest lighting is drawn first.
+            first = max(loc.get("lightings") or [lighting], key=lambda lt: light_rank(lt.get("tags", "")))
+            if light_rank(first.get("tags", "")) > light_rank(lighting.get("tags", "")):
+                key, lighting = bible_mod.set_key(loc["id"], first["id"]), first
+                path = set_path(series.id, key)
         log.info("draw location sheet %s", key)
         doing(f"drawing {key}")
         job = set_job(series, key, await comfy.design_model(place=True))
@@ -609,7 +616,8 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
         for attempt in range(SET_ATTEMPTS):
             out = path if attempt == 0 else path.with_name(f"{path.stem}-try{attempt}.png")
             await comfy.render(job, out)
-            tries.append((sheet_faults(out), attempt, out))
+            # A relit sheet may be dark: its base already shows the place.
+            tries.append((sheet_faults(out, dark_ok=job.init_image is not None), attempt, out))
             if not tries[-1][0]:
                 break
             log.info("location sheet %s: %s; drawing it again", key, ", ".join(tries[-1][0]))
@@ -625,17 +633,70 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
 
 
 SET_ATTEMPTS = 3
+# Another lighting of a place is its first sheet repainted: graded toward the new light, then redrawn
+# this much. At 0.55 the tents, wagons and benches stay where they were and the light is new; at
+# 0.7 the place is redesigned.
+RELIGHT_DENOISE = 0.55
+_DARK_LIGHT = re.compile(r"\b(?:night|midnight|moon\w*|dark\w*|candle\w*|torch\w*|lantern|starlight|"
+                         r"dim|pitch[- ]black|underground|cave)\b", re.I)
+_LOW_SUN = re.compile(r"\b(?:sunset|sunrise|dusk|dawn|twilight|golden hour|evening|red sky)\b", re.I)
+_DAYLIGHT = re.compile(r"\b(?:day\w*|sun\w*|noon|morning|afternoon|bright|clear sky|overcast)\b", re.I)
+_WARM_LIGHT = re.compile(r"\b(?:candle\w*|torch\w*|fire\w*|bonfire|lantern|hearth|lamp\w*|ember\w*)\b", re.I)
+
+
+def light_rank(tags: str) -> int:
+    """How bright a lighting is, from its tags: 3 daylight, 2 low sun, 1 other, 0 dark."""
+    return 0 if _DARK_LIGHT.search(tags) else 2 if _LOW_SUN.search(tags) else 3 if _DAYLIGHT.search(tags) else 1
+
+
+def _brightness(path) -> float:
+    with Image.open(path) as im:
+        return float(np.asarray(im.convert("L")).mean())
+
+
+def set_base(series: Series, key: str):
+    """The sheet another lighting of the same place is repainted from: the brightest one drawn."""
+    loc, _ = bible_mod.sets(series.bible)[key]
+    drawn = [(light_rank(lt.get("tags", "")), p) for lt in loc.get("lightings") or []
+             if bible_mod.set_key(loc["id"], lt["id"]) != key
+             and (p := set_path(series.id, bible_mod.set_key(loc["id"], lt["id"]))).exists()]
+    return max(drawn, key=lambda d: (d[0], _brightness(d[1])))[1] if drawn else None
+
+
+# Color the base sheet is multiplied by before it is repainted, per kind of light.
+_GRADES = {"dark": (0.25, 0.28, 0.42), "dark_warm": (0.42, 0.3, 0.2), "low_sun": (1.0, 0.72, 0.48)}
+
+
+def relight_start(base, lighting: dict):
+    """The base sheet graded toward a lighting (darker and bluer for night), as the starting image
+    for that lighting's sheet; the repaint keeps the place and draws the light."""
+    tags = lighting.get("tags", "")
+    rank = light_rank(tags)
+    kind = ("dark_warm" if _WARM_LIGHT.search(tags) and not re.search(r"\bnight\b", tags, re.I) else "dark") \
+        if rank == 0 else "low_sun" if rank == 2 else None
+    out = base.parent / "views" / f"relit_{lighting['id']}_{base.stem}_{base.stat().st_mtime_ns}.png"
+    if not out.exists():
+        out.parent.mkdir(exist_ok=True)
+        for old in out.parent.glob(f"relit_{lighting['id']}_*.png"):
+            old.unlink()
+        with Image.open(base) as im:
+            a = np.asarray(im.convert("RGB"), dtype=np.float32) / 255
+        if kind:
+            a = a * np.array(_GRADES[kind])
+        elif rank == 3 and a.mean() < 0.35:
+            a = a ** 0.6  # a day repainted from a darker sheet
+        Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).save(out)
+    return out
 TOO_DARK = 25  # mean brightness (0-255) below which a sheet doesn't show its place
 
 
-def sheet_faults(path) -> list[str]:
+def sheet_faults(path, dark_ok: bool = False) -> list[str]:
     """What makes a location sheet unusable as the picture of its place."""
     faults = []
     if cut_out(path):
         faults.append("a cut-out on white")
-    with Image.open(path) as im:
-        if np.asarray(im.convert("L")).mean() < TOO_DARK:
-            faults.append("too dark")
+    if not dark_ok and _brightness(path) < TOO_DARK:
+        faults.append("too dark")
     return faults
 
 
@@ -660,17 +721,22 @@ def set_job(series: Series, key: str, design: comfy.Design | None = None) -> com
     theme = themes.get(series.theme)
     seed = versions.seed(set_path(series.id, key), f"{series.id}:{key}")
     if design:
-        return comfy.Job(positive=design_set_prompt(series.bible, theme, loc, lighting),
-                         negative=_join(DESIGN_NEGATIVE, world_negative, "people, person, 1girl, 1boy", SET_DESIGN_NEGATIVE),
-                         width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, design=design)
-    return comfy.Job(
-        positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
-                       world, SET_FRAMING,
-                       place_tags(loc, "establishing"), entry_tags(series.bible, things), lighting.get("tags", "")),
-        negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE,
-                       VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else ""),
-        width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, sampling=comfy.QUALITY_SAMPLING,
-    )
+        job = comfy.Job(positive=design_set_prompt(series.bible, theme, loc, lighting),
+                        negative=_join(DESIGN_NEGATIVE, world_negative, "people, person, 1girl, 1boy", SET_DESIGN_NEGATIVE),
+                        width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, design=design)
+    else:
+        job = comfy.Job(
+            positive=_join(without_person_detail(style.get("positive_prefix", "")), model_positive, theme.positive,
+                           world, SET_FRAMING,
+                           place_tags(loc, "establishing"), entry_tags(series.bible, things), lighting.get("tags", "")),
+            negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, SET_NEGATIVE,
+                           VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else ""),
+            width=SET_SIZE[0], height=SET_SIZE[1], seed=seed, sampling=comfy.QUALITY_SAMPLING,
+        )
+    if base := set_base(series, key):
+        # The same place in another light: its first sheet, repainted.
+        job.init_image, job.denoise = set_start(relight_start(base, lighting), *SET_SIZE), RELIGHT_DENOISE
+    return job
 
 
 # ---- Places and things in sentences (comfy.Design models) --------------------------------

@@ -367,3 +367,32 @@ def test_wide_panels_with_people_are_laid_out_by_the_design_model_first(monkeypa
     assert not wide[2] and wide[3] == pipeline.layout_path(ch, 1) and wide[4] == pipeline.LAYOUT_DENOISE
     close = next(d for d in drawn if d[:2] == ("panels", "000"))
     assert close[3] is None  # other shots are drawn in one go
+
+
+def test_other_lightings_of_a_place_are_its_brightest_sheet_relit(monkeypatch):
+    drawn = []
+
+    async def fake_render(job, out):
+        drawn.append((out.stem, job))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height), (200, 180, 150) if out.stem == "day" else (10, 10, 20)).save(out)
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    bible = _bible()
+    bible["locations"][0]["lightings"] = [{"id": "night", "tags": "night, moonlight through plank gaps"},
+                                          {"id": "day", "tags": "daytime, sunlight through plank gaps"}]
+    series = Series(id=85, title="t", start_url="u", bible=bible)
+
+    async def draw(keys):
+        while await pipeline.draw_next_set(series, keys):
+            pass
+
+    asyncio.run(draw(["carriage/night"]))
+    # Only the night is needed, but the day is drawn first: darkening a picture works, brightening doesn't.
+    assert [name for name, _ in drawn] == ["day", "night"]
+    day, night = drawn[0][1], drawn[1][1]
+    assert day.init_image is None
+    assert night.init_image and night.denoise == pipeline.RELIGHT_DENOISE and len(drawn) == 2  # dark is fine
+    graded = Image.open(night.init_image).getpixel((0, 0))
+    assert graded[2] > graded[0] and sum(graded) < sum((200, 180, 150)) / 2  # darker and bluer
+    assert pipeline.set_base(series, "carriage/day") == pipeline.set_path(85, "carriage/night")
