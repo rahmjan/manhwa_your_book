@@ -382,13 +382,19 @@ _HELD_ITEM = re.compile(
 # Hair colors in words the image model doesn't know, and its tag for them. "Golden hair" is drawn
 # black unless something else in the prompt happens to say gold.
 _HAIR_WORDS = [(re.compile(r"\b(?:[a-z]+ )?gold(?:en)? hair\b", re.I), "blonde hair"),
-               (re.compile(r"\b(?:fair|flaxen|straw[- ]colored) hair\b", re.I), "light blonde hair")]
+               (re.compile(r"\b(?:fair|flaxen|straw[- ]colored) hair\b", re.I), "light blonde hair"),
+               # Grown-ups: there is no "1man" tag, a man is "1boy" and his age "mature male". A scarred
+               # knight of about 40 was drawn as a youth.
+               (re.compile(r"\b1man\b", re.I), "1boy, mature male"),
+               (re.compile(r"\b1woman\b", re.I), "1girl, mature female"),
+               (re.compile(r"\b(?:middle[- ]aged|adult|grown) man\b", re.I), "mature male, adult"),
+               (re.compile(r"\b(?:middle[- ]aged|adult|grown) woman\b", re.I), "mature female, adult")]
 
 
 def appearance(tags: str) -> str:
     for pattern, tag in _HAIR_WORDS:
         tags = pattern.sub(tag, tags)
-    return tags
+    return _tags_once(tags)
 
 
 # Tags that sexualize a body. A character under 18 is never drawn with them, whatever the bible says.

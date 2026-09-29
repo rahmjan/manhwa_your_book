@@ -277,3 +277,8 @@ def test_previous_chapters_say_how_everyone_was_last_seen():
                                                      {"look": "g_v1", "position": "right", "pose": "grinning"}],
          "action": "b", "bubbles": []}]}
     assert pipeline._compact_script(script).endswith("Last seen: l_v1: bruised, sitting; g_v1: grinning")
+
+
+def test_grown_ups_are_tagged_as_the_image_model_knows_them():
+    assert pipeline.appearance("1man, middle-aged man, scar") == "1boy, mature male, adult, scar"
+    assert pipeline.appearance("1woman, golden hair") == "1girl, mature female, blonde hair"
