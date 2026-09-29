@@ -195,8 +195,8 @@ export default function StatusBar() {
           {designModels.options.map((m) => <option key={m} value={m}>{modelLabel(m)}</option>)}
         </select>
       </label>
-      <p className="hint small">Location sheets and pictures of items are drawn with this model from plain
-        sentences; characters and panels use the drawing checkpoint.</p>
+      <p className="hint small">Location sheets, pictures of items and panels without characters are drawn
+        with this model from plain sentences; characters and the panels showing them use the drawing checkpoint.</p>
       </section>
       <section className="statusbar">
       <h2>Text</h2>
