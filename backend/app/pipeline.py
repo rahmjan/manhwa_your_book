@@ -1125,8 +1125,20 @@ def light_only(tags: str) -> str:
 CLOSE_FRAMING = {"close-up": "portrait, upper body", "extreme close-up": "portrait"}
 
 
-# One person drawn: the same person twice (or a grid of them) is the checkpoint's commonest mistake.
-SOLO_NEGATIVE = {"boy": "2boys, multiple boys, clone", "girl": "2girls, multiple girls, clone"}
+def extra_people_negative(people: list[str | None]) -> str:
+    """Negative tags for one person more than the panel draws: the same person twice (or a third
+    one in a two-shot) is the checkpoint's commonest mistake."""
+    if not people or None in people:
+        return ""
+    boys, girls = people.count("boy"), people.count("girl")
+    tags = ["clone", "crowd"]
+    if len(people) == 1:
+        tags += ["multiple boys"] if boys else ["multiple girls"]
+    if boys:
+        tags.append(f"{boys + 1}boys")
+    if girls:
+        tags.append(f"{girls + 1}girls")
+    return ", ".join(tags)
 
 
 def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
@@ -1225,7 +1237,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         positive=positive,
         negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, PANEL_NEGATIVE,
                        VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else "",
-                       SOLO_NEGATIVE.get(people[0] or "", "") if len(people) == 1 and not creatures else "",
+                       "" if creatures else unasked(extra_people_negative(people), positive),
                        MINOR_NEGATIVE if any(is_minor(known[m["look"]][0]) for m in cast) else "",
                        sex_negative(people, _join(positive, *persons))),
         width=w, height=h,

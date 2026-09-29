@@ -237,7 +237,8 @@ def test_solo_panels_negate_a_second_person():
     two = _job({"shot": "medium", "location": "carriage", "art_prompt": "x",
                 "cast": [{"look": "leylin_v1", "position": "left", "pose": "a"},
                          {"look": "george_v1", "position": "right", "pose": "b"}]})
-    assert "multiple boys" in solo.negative and "multiple boys" not in two.negative
+    assert "multiple boys" in solo.negative and "2boys" in solo.negative
+    assert "multiple boys" not in two.negative and "3boys" in two.negative and "2boys" not in two.negative
 
 
 def test_minors_are_never_sexualized():
