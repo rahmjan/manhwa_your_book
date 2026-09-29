@@ -99,6 +99,10 @@ def _compact_script(script: dict) -> str:
         for b in p.get("bubbles", []):
             who = "+".join(b.get("speakers") or []) or b["type"]
             lines.append(f"   {who} ({b['type']}): {b['text']}")
+    # How everyone was last seen: wounds, clothes and where they are carry into the next chapter.
+    last = {m["look"]: m.get("pose", "") for p in script.get("panels", []) for m in p.get("cast", [])}
+    if last:
+        lines.append("Last seen: " + "; ".join(f"{look}: {pose}" for look, pose in last.items()))
     return "\n".join(lines)
 
 

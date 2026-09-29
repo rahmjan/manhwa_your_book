@@ -267,3 +267,13 @@ def test_jewelry_is_left_out_unless_the_panel_shows_it():
     assert pipeline.look_tags(char, look) == "1boy, tunic, earrings"
     assert pipeline.look_entries(bible, ["ring"]) == []
     assert not pipeline.without_jewelry("silver chain necklace, pendant")
+
+
+def test_previous_chapters_say_how_everyone_was_last_seen():
+    script = {"summary": "s", "panels": [
+        {"shot": "wide", "location": "c", "cast": [{"look": "l_v1", "position": "center", "pose": "lying on floor"}],
+         "action": "a", "bubbles": []},
+        {"shot": "medium", "location": "c", "cast": [{"look": "l_v1", "position": "left", "pose": "bruised, sitting"},
+                                                     {"look": "g_v1", "position": "right", "pose": "grinning"}],
+         "action": "b", "bubbles": []}]}
+    assert pipeline._compact_script(script).endswith("Last seen: l_v1: bruised, sitting; g_v1: grinning")

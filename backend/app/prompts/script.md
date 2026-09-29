@@ -59,6 +59,11 @@ The script is the only source for drawing, so it must contain everything the art
      "hand on own chin", "blood on face", "bruise on cheek", "bandaged head". Only what is visible in
      the shot: a wound on the back of the head can't be seen in a face close-up, so it is left out
      (or shown as "blood on hair"), not drawn as something on the face.
+     Every panel is drawn on its own, from its tags alone, so state carries over by repeating it: a
+     temporary state (blood, bruises, bandages, dirt, wet or torn clothes, no shirt) is in the pose of
+     every later panel that shows that part of the character, in this and later chapters, until the
+     story ends it (the wound is treated, they wash or change); where they are and how they are placed
+     stays too (sitting on the floor until they get up, holding the bottle until they put it down).
      A character who only speaks off-panel is NOT in the cast.
      Never use a bible character's look for someone else.
    - extras: max 2 unnamed or one-off people visible in the panel who are not in the bible (servants,
