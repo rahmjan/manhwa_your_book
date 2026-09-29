@@ -1229,6 +1229,35 @@ def light_only(tags: str) -> str:
 CLOSE_FRAMING = {"close-up": "portrait, upper body", "extreme close-up": "portrait"}
 
 
+# Hair colors, and the ones close enough to be drawn for each other (light brown, platinum blonde).
+HAIR_COLORS = {"black": "black hair", "brown": "brown hair", "blonde": "blonde hair",
+               "red": "red hair, orange hair", "white": "white hair, grey hair, silver hair",
+               "pink": "pink hair", "blue": "blue hair", "green": "green hair", "purple": "purple hair"}
+_HAIR_NEAR = {"black": {"brown"}, "brown": {"black", "blonde"}, "blonde": {"brown", "white"},
+              "white": {"blonde"}}
+_HAIR_WORD = {"ginger": "red", "auburn": "red", "orange": "red", "grey": "white", "gray": "white",
+              "silver": "white", "platinum": "white", "golden": "blonde", "yellow": "blonde", "blond": "blonde"}
+
+
+def hair_color(tags: str) -> str | None:
+    for m in re.finditer(r"\b(\w+)\s+hair\b", tags, re.I):
+        word = m.group(1).lower()
+        color = _HAIR_WORD.get(word, word)
+        if color in HAIR_COLORS:
+            return color
+    return None
+
+
+def hair_negative(persons: list[str]) -> str:
+    """The hair colors nobody in the picture has (nor one close to theirs), to negate: brown hair
+    drifted to orange and red from panel to panel. Nothing when anyone's hair color is unknown."""
+    colors = [hair_color(p) for p in persons]
+    if not colors or None in colors:
+        return ""
+    kept = set(colors).union(*(_HAIR_NEAR.get(c, set()) for c in colors))
+    return ", ".join(tags for c, tags in HAIR_COLORS.items() if c not in kept)
+
+
 def extra_people_negative(people: list[str | None]) -> str:
     """Negative tags for one person more than the panel draws: the same person twice (or a third
     one in a two-shot) is the checkpoint's commonest mistake."""
@@ -1253,12 +1282,16 @@ CONTINUITY_WEIGHT = 0.25
 
 
 def earlier_panel(ch: Chapter, i: int, look_id: str):
-    """The last drawn panel before panel i, in its scene, that shows only this look."""
+    """The last drawn panel before panel i, in its scene, that shows only this look. Not a close-up:
+    it carries the clothes, and its face-sized details spread (a streak of blood in the hair turned
+    the hair orange in the panels after it)."""
     panels = ch.script["panels"]
     here = (panels[i].get("scene"), panels[i].get("location"))  # scripts before scenes had a location
     for j in range(i - 1, -1, -1):
         p = panels[j]
         if (p.get("scene"), p.get("location")) != here:
+            continue
+        if p.get("shot") in CLOSE_SHOTS:
             continue
         if [m["look"] for m in p.get("cast", [])] == [look_id] and (path := panel_path(ch, j)).exists():
             return path
@@ -1367,7 +1400,8 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
                        "" if creatures else unasked(extra_people_negative(people), positive),
                        MINOR_NEGATIVE if any(is_minor(known[m["look"]][0]) for m in cast) else "",
                        sex_negative(people, _join(positive, *persons)),
-                       unasked(JEWELRY_NEGATIVE, _join(positive, *persons)) if cast else ""),
+                       unasked(JEWELRY_NEGATIVE, _join(positive, *persons)) if cast else "",
+                       "" if creatures else unasked(hair_negative(persons), _join(positive, *persons))),
         width=w, height=h,
         seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
         refs=refs, regions=regions,
@@ -1471,11 +1505,13 @@ def _needs_layout(panel: dict) -> bool:
     return panel.get("shot") in LAYOUT_SHOTS and bool(panel.get("cast") or panel.get("creatures"))
 
 
-def collage(path, margin: float = 0.06, step: int = 20, cover: float = 0.9) -> bool:
+def collage(path, margin: float = 0.06, step: int = 20, cover: float = 0.8) -> bool:
     """True when a picture is split into panels: a straight line crosses it from edge to edge.
 
     Measured over a 3-pixel window, so a thin gutter counts as well as a hard cut. Drawn edges
-    and horizons rarely cross more than ~70% of the width; gutters cross all of it.
+    and horizons rarely cross more than ~70% of the width; a soft cut between two shots crossed
+    84% (hair reaching over it), so 80% counts. Now and then a wall's trim does too, and the panel
+    is drawn once more.
     """
     with Image.open(path) as im:
         a = np.asarray(im.convert("RGB"), dtype=np.int16)

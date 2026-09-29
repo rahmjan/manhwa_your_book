@@ -282,3 +282,17 @@ def test_previous_chapters_say_how_everyone_was_last_seen():
 def test_grown_ups_are_tagged_as_the_image_model_knows_them():
     assert pipeline.appearance("1man, middle-aged man, scar") == "1boy, mature male, adult, scar"
     assert pipeline.appearance("1woman, golden hair") == "1girl, mature female, blonde hair"
+
+
+def test_hair_colors_nobody_has_are_negated():
+    assert pipeline.hair_color("1boy, short messy hair, brown hair") == "brown"
+    assert pipeline.hair_color("platinum blonde hair") == "blonde"  # near white: neither is negated
+    neg = pipeline.hair_negative(["1boy, brown hair, brown eyes"])
+    assert "red hair" in neg and "orange hair" in neg and "white hair" in neg
+    assert "brown hair" not in neg and "blonde hair" not in neg and "black hair" not in neg  # close to brown
+    both = pipeline.hair_negative(["brown hair", "golden hair"])
+    assert "blonde hair" not in both and "red hair" in both
+    assert pipeline.hair_negative(["brown hair", "hooded figure"]) == ""  # someone's hair is unknown
+    job = _job({"shot": "medium", "location": "carriage", "art_prompt": "",
+                "cast": [{"look": "leylin_v1", "position": "center", "pose": "sitting"}]})
+    assert "orange hair" in job.negative and "brown hair" not in job.negative
