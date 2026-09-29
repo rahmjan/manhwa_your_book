@@ -109,6 +109,8 @@ still show the location. The theme also steers the bible (palette, dramatic ligh
 (emotional beats as close-ups). Changing it affects panels and location sheets drawn afterwards;
 redraw a chapter to apply it to pages already drawn.
 
+A panel follows the ones before it: the last panel of the same scene that showed a character alone is a light reference for that character (in their part of the panel), so clothes, wounds and light carry over from panel to panel. The script repeats temporary states (blood, bruises, sitting on the floor) in every panel until the story ends them.
+
 When more than one person is in a panel, each one's tags are applied only to their own part of the
 image (regional prompts), so hair, clothes and sex don't bleed between characters. A faction's tags
 are not added to its members (their outfit tags say what they wear), and a location's entries are

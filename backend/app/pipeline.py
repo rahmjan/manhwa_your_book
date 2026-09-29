@@ -1245,6 +1245,26 @@ def extra_people_negative(people: list[str | None]) -> str:
     return ", ".join(tags)
 
 
+# A panel follows the ones before it: the last panel of the same scene that showed a character alone
+# is a reference for that character (in their region). Tags and sheets alone gave them other clothes
+# in every panel.
+# (The face sheet's bust as the clothes reference of close-ups washed them out into pastel.)
+CONTINUITY_WEIGHT = 0.25
+
+
+def earlier_panel(ch: Chapter, i: int, look_id: str):
+    """The last drawn panel before panel i, in its scene, that shows only this look."""
+    panels = ch.script["panels"]
+    here = (panels[i].get("scene"), panels[i].get("location"))  # scripts before scenes had a location
+    for j in range(i - 1, -1, -1):
+        p = panels[j]
+        if (p.get("scene"), p.get("location")) != here:
+            continue
+        if [m["look"] for m in p.get("cast", [])] == [look_id] and (path := panel_path(ch, j)).exists():
+            return path
+    return None
+
+
 def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     bible = series.bible
     panel = ch.script["panels"][i]
@@ -1311,6 +1331,9 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
             # split it into a collage of several panels.
             view = sheets.views(body, sheets.BODY)[angle if angle in sheets.BODY.views else "front"]
             refs.append(comfy.Ref([view], face=False, weight=0.25, end_at=0.5, mask=mask))
+        if earlier := earlier_panel(ch, i, m["look"]):
+            # The character as last drawn in this scene: same clothes, state and light as before.
+            refs.append(comfy.Ref([earlier], face=False, weight=CONTINUITY_WEIGHT, end_at=0.6, mask=mask))
     persons += [appearance(inside(e.get("tags", ""))) for e in extras]
     for c, mask in zip(creatures, masks[len(cast) + len(extras):]):
         category, entry = known_entries[c["entry"]]

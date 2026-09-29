@@ -396,3 +396,27 @@ def test_other_lightings_of_a_place_are_its_brightest_sheet_relit(monkeypatch):
     graded = Image.open(night.init_image).getpixel((0, 0))
     assert graded[2] > graded[0] and sum(graded) < sum((200, 180, 150)) / 2  # darker and bluer
     assert pipeline.set_base(series, "carriage/day") == pipeline.set_path(85, "carriage/night")
+
+
+def test_panels_follow_the_earlier_panels_of_their_scene(monkeypatch):
+    monkeypatch.setitem(settings._settings, "image_model", "Illustrious-XL-v0.1.safetensors")
+    series = Series(id=86, title="t", start_url="u", bible=_bible())
+    solo = [{"look": "leylin_v1", "position": "center", "pose": "sitting"}]
+    ch = Chapter(series_id=86, number=1, url="u", script={
+        "scenes": [{"id": "s1", "location": "carriage", "lighting": "day"},
+                   {"id": "s2", "location": "carriage", "lighting": "day"}],
+        "panels": [{"shot": "medium", "scene": "s1", "cast": solo, "art_prompt": "a"},
+                   {"shot": "medium", "scene": "s2", "cast": solo, "art_prompt": "b"},
+                   {"shot": "close-up", "scene": "s1", "cast": solo, "art_prompt": "c"}]})
+    for i in range(2):
+        path = pipeline.panel_path(ch, i)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8)).save(path)
+    face, _ = pipeline.ref_paths(86, "leylin_v1")
+    face.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (sheets.FACE.width, sheets.FACE.height)).save(face)
+    assert pipeline.earlier_panel(ch, 2, "leylin_v1") == pipeline.panel_path(ch, 0)  # not s2's panel
+    assert pipeline.earlier_panel(ch, 0, "leylin_v1") is None
+    refs = pipeline.panel_job(series, ch, 2).refs
+    assert [r.images for r in refs if not r.face] == [[pipeline.panel_path(ch, 0)]]
+    assert refs[-1].weight == pipeline.CONTINUITY_WEIGHT
