@@ -713,6 +713,7 @@ def regenerate_panel(series_id: int, number: int, index: int, session: Session =
     """Draw one panel again; the current one is kept as a version."""
     ch, path = _panel(session, series_id, number, index)
     versions.archive(path)
+    pipeline.layout_path(ch, index).unlink(missing_ok=True)  # a new layout too
     _needs_reletter(session, ch, ChapterStatus.scripted)
     return {"ok": True}
 
@@ -794,6 +795,7 @@ def _apply_action(session: Session, ch: Chapter, action: str) -> str:
         for f in d.glob("*"):
             if f.is_file():
                 f.unlink()
+        shutil.rmtree(d / "layouts", ignore_errors=True)
         ch.status, ch.strips = ChapterStatus.scripted, None
     elif action == "reletter":
         if ch.status not in (ChapterStatus.rendered, ChapterStatus.ready):

@@ -1219,14 +1219,31 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
 _CROWD = re.compile(r"\b(?:figures?|people|crowd|silhouettes?|someone|passers?-?by)\b", re.I)
 
 
-def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design) -> comfy.Job | None:
+def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design,
+                     layout: bool = False) -> comfy.Job | None:
     """A panel without cast or creatures (a close-up of a thing, an empty place, a crowd), drawn with
     the design model, which follows the script's description far better; None for other panels,
-    which need the characters' references."""
+    which need the characters' references.
+
+    layout=True: any panel, its cast described by name, look and pose, as the layout the checkpoint
+    then repaints with their references (see render_next_panel)."""
     panel = ch.script["panels"][i]
-    if panel.get("cast") or panel.get("creatures"):
+    if (panel.get("cast") or panel.get("creatures")) and not layout:
         return None
     bible = series.bible
+    if layout:
+        looks = bible_mod.looks(bible)
+        known_entries = bible_mod.entries(bible)
+        described = [{"position": m.get("position", "center"), "tags": _join(
+            f"{m.get('position', 'center')}: {looks[m['look']][0].get('name', '')}",
+            appearance(looks[m["look"]][1].get("appearance_tags", "")),
+            worn_only(looks[m["look"]][1].get("outfit_tags", "")), m.get("pose", ""))}
+            for m in panel.get("cast", []) if m["look"] in looks]
+        described += [{"position": c.get("position", "center"), "tags": _join(
+            f"{c.get('position', 'center')}: {known_entries[c['entry']][1].get('name', c['entry'])}",
+            entry_tags(bible, [c["entry"]]), c.get("pose", ""))}
+            for c in panel.get("creatures") or [] if c["entry"] in known_entries]
+        panel = {**panel, "cast": [], "creatures": [], "extras": described + (panel.get("extras") or [])}
     style = bible.get("style", {})
     theme = themes.get(series.theme)
     shot = panel.get("shot", "")
@@ -1269,6 +1286,20 @@ def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design) 
 
 
 PANEL_ATTEMPTS = 3
+# Wide shots with people: the design model lays the panel out (it follows poses and composition
+# far better: someone lying on the floor, a circle of wagons), then the checkpoint repaints it with
+# the characters' references. At 0.55 the layout holds and the faces, hair and clothes become the
+# characters'; at 0.7 the layout is lost.
+LAYOUT_SHOTS = ("establishing", "wide")
+LAYOUT_DENOISE = 0.55
+
+
+def layout_path(ch: Chapter, i: int):
+    return config.chapter_dir(ch.series_id, ch.number) / "layouts" / f"{i:03d}.png"
+
+
+def _needs_layout(panel: dict) -> bool:
+    return panel.get("shot") in LAYOUT_SHOTS and bool(panel.get("cast") or panel.get("creatures"))
 
 
 def collage(path, margin: float = 0.06, step: int = 20, cover: float = 0.9) -> bool:
@@ -1298,12 +1329,19 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
     missing = [i for i in range(len(panels)) if not panel_path(ch, i).exists()]
     if missing:
         design = await comfy.design_model()
-        # Panels the design model draws come first, together: switching models on every other
-        # panel reloads them each time.
+        # Whatever the design model draws (panels without people, layouts) comes first, together:
+        # switching models on every other panel reloads them each time.
+        if design and (todo := [i for i in missing if _needs_layout(panels[i]) and not layout_path(ch, i).exists()]):
+            i = todo[0]
+            log.info("layout s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
+            await comfy.render(design_panel_job(series, ch, i, design, layout=True), layout_path(ch, i))
+            return
         jobs = {i: design and design_panel_job(series, ch, i, design) for i in missing}
         i = next((i for i in missing if jobs[i]), missing[0])
         log.info("render s%s ch%s panel %d/%d", series.id, ch.number, i + 1, len(panels))
         job = jobs[i] or panel_job(series, ch, i)
+        if not jobs[i] and _needs_layout(panels[i]) and layout_path(ch, i).exists():
+            job.init_image, job.denoise = layout_path(ch, i), LAYOUT_DENOISE
         shot = panels[i].get("shot", "")
         for attempt in range(PANEL_ATTEMPTS):
             await comfy.render(job, panel_path(ch, i))

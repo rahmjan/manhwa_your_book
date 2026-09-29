@@ -333,3 +333,37 @@ def test_dark_or_cut_out_sheets_are_drawn_again_and_the_best_kept(monkeypatch):
     path = pipeline.set_path(83, "room/night")
     assert len(drawn) == 3 and drawn[1] == drawn[0] + 1
     assert Image.open(path).getpixel((0, 0))[0] == 90 and not list(path.parent.glob("*-try*"))
+
+
+def test_wide_panels_with_people_are_laid_out_by_the_design_model_first(monkeypatch):
+    drawn = []
+
+    async def fake_render(job, out):
+        drawn.append((out.parent.name, out.stem, job.design is not None, job.init_image, job.denoise))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (job.width, job.height), (128, 128, 128)).save(out)
+
+    async def design_model(place=False):
+        return ANIMA
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    monkeypatch.setattr(comfy, "design_model", design_model)
+    series = Series(id=84, title="t", start_url="u", bible=_bible())
+    ch = Chapter(series_id=84, number=1, url="u", script={"panels": [
+        {"shot": "close-up", "cast": [{"look": "leylin_v1", "position": "center", "pose": "smiling"}], "art_prompt": "x"},
+        {"shot": "wide", "cast": [{"look": "leylin_v1", "position": "center", "pose": "lying on floor"}],
+         "art_prompt": "high angle"},
+    ]})
+    class Session:
+        def add(self, obj): pass
+        def commit(self): pass
+        def refresh(self, obj): pass
+
+    asyncio.run(pipeline.render_next_panel(Session(), series, ch))  # the layout, before any panel
+    assert drawn[0][:3] == ("layouts", "001", True)
+    while ch.status != "rendered":
+        asyncio.run(pipeline.render_next_panel(Session(), series, ch))
+    wide = next(d for d in drawn if d[:2] == ("panels", "001"))
+    assert not wide[2] and wide[3] == pipeline.layout_path(ch, 1) and wide[4] == pipeline.LAYOUT_DENOISE
+    close = next(d for d in drawn if d[:2] == ("panels", "000"))
+    assert close[3] is None  # other shots are drawn in one go
