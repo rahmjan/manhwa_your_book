@@ -98,7 +98,8 @@ place's name and tags in a sentence; the inside of a vehicle is described as suc
 inside of a carriage, seen from inside"), while panels there leave the vehicle's name out, since
 the drawing checkpoint would draw the carriage itself standing in a room. A sheet drawn as a
 cut-away on white is drawn again. Panels without characters (a thing in close-up, an empty place)
-are drawn entirely with that model too.
+are drawn entirely with that model too. After regenerating a location sheet, **Redraw panels here**
+(under that sheet) draws again every panel set in that place and light, keeping the old ones as versions.
 
 **Art theme**: when adding a novel on the home page, choose a theme (also changeable on the
 series page). **Exiled Heavy Knight (dark)** draws like the webtoon of *The Exiled Heavy Knight

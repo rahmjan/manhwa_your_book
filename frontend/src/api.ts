@@ -260,6 +260,8 @@ export const api = {
     req(`/api/series/${id}/looks/${lookId}/refs/${part}/versions/${name}/use`, { method: 'POST' }),
   deleteRefVersion: (id: number, lookId: string, part: RefPart, name: string) =>
     req(`/api/series/${id}/looks/${lookId}/refs/${part}/versions/${name}`, { method: 'DELETE' }),
+  redrawSetPanels: (id: number, locationId: string, lightingId: string) =>
+    req<{ redrawn: Record<string, number> }>(`/api/series/${id}/locations/${locationId}/lightings/${lightingId}/redraw-panels`, { method: 'POST' }),
   drawSet: (id: number, locationId: string, lightingId: string) =>
     req(`/api/series/${id}/locations/${locationId}/lightings/${lightingId}/draw?redraw=true`, { method: 'POST' }),
   useSetVersion: (id: number, locationId: string, lightingId: string, name: string) =>

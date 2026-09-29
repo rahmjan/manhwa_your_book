@@ -342,6 +342,9 @@ export default function SeriesPage({ id }: { id: number }) {
                         </div>
                         <b className="mono">{lt.id}</b>
                         <p className="small muted">{lt.tags}</p>
+                        <button className="small" disabled={s.set_requests.includes(key)}
+                          title="Draw again the panels set here, e.g. after regenerating this sheet (current panels are kept as versions)"
+                          onClick={() => act(() => api.redrawSetPanels(id, loc.id, lt.id))}>Redraw panels here</button>
                       </div>
                     )
                   })}

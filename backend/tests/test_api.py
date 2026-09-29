@@ -301,3 +301,27 @@ def test_panel_regenerate_and_swap_reletter_the_chapter(client):
     assert ch["status"] == "rendered" and ch["requested"]
     assert panel.read_bytes() == b"x"
     assert c.post(f"/api/series/{sid}/chapters/1/panels/5/regenerate").status_code == 404
+
+
+def test_redraw_panels_of_a_place(client):
+    c, sid = client
+    bible = _with_bible(sid)
+    bible["locations"] = [{"id": "camp", "name": "Camp", "tags": "outdoors", "lightings": [{"id": "night", "tags": "n"}]},
+                          {"id": "road", "name": "Road", "tags": "outdoors", "lightings": [{"id": "day", "tags": "d"}]}]
+    script = {"scenes": [{"id": "s1", "location": "camp", "lighting": "night"}, {"id": "s2", "location": "road", "lighting": "day"}],
+              "panels": [{"scene": "s1", "cast": []}, {"scene": "s2", "cast": []}, {"scene": "s1", "cast": []}]}
+    with Session(engine) as session:
+        series = session.get(Series, sid)
+        series.bible = bible
+        ch = session.exec(__import__("sqlmodel").select(Chapter).where(Chapter.series_id == sid, Chapter.number == 1)).one()
+        ch.script = script
+        session.add(series)
+        session.add(ch)
+        session.commit()
+    panels = config.chapter_dir(sid, 1) / "panels"
+    for i in range(3):
+        (panels / f"{i:03d}.png").write_bytes(b"x")
+    assert c.post(f"/api/series/{sid}/locations/camp/lightings/night/redraw-panels").json() == {"redrawn": {"1": 2}}
+    assert not (panels / "000.png").exists() and (panels / "001.png").exists() and not (panels / "002.png").exists()
+    assert statuses(c, sid)[1] == "scripted"
+    assert c.post(f"/api/series/{sid}/locations/camp/lightings/day/redraw-panels").status_code == 404

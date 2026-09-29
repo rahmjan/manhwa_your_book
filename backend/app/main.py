@@ -616,6 +616,28 @@ def _set_path(series: Series, location_id: str, lighting_id: str) -> tuple[str, 
     return key, pipeline.set_path(series.id, key)
 
 
+@app.post("/api/series/{series_id}/locations/{location_id}/lightings/{lighting_id}/redraw-panels")
+def redraw_set_panels(series_id: int, location_id: str, lighting_id: str, session: Session = Depends(get_session)):
+    """Draw again every drawn panel set in this place and light (after its sheet changed); the
+    current panels are kept as versions."""
+    series = _series_or_404(session, series_id)
+    key, _ = _set_path(series, location_id, lighting_id)
+    redrawn = {}
+    for ch in session.exec(select(Chapter).where(Chapter.series_id == series_id)).all():
+        if not ch.script:
+            continue
+        here = [i for i, p in enumerate(ch.script["panels"])
+                if (place := bible_mod.panel_place(series.bible, ch.script, p))[0] and place[1]
+                and bible_mod.set_key(place[0]["id"], place[1]["id"]) == key and pipeline.panel_path(ch, i).exists()]
+        for i in here:
+            versions.archive(pipeline.panel_path(ch, i))
+            pipeline.layout_path(ch, i).unlink(missing_ok=True)
+        if here:
+            _needs_reletter(session, ch, ChapterStatus.scripted)
+            redrawn[ch.number] = len(here)
+    return {"redrawn": redrawn}
+
+
 def _request_sets(session: Session, series: Series, keys: list[str]) -> None:
     series.set_requests = [*(series.set_requests or []), *(k for k in keys if k not in (series.set_requests or []))]
     session.add(series)
