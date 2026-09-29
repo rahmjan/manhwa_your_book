@@ -582,17 +582,38 @@ async def draw_next_set(series: Series, keys: list[str], doing=_quiet) -> bool:
         log.info("draw location sheet %s", key)
         doing(f"drawing {key}")
         job = set_job(series, key, await comfy.design_model(place=True))
+        tries = []  # (faults, attempt, file); the first attempt is drawn where the sheet belongs
         for attempt in range(SET_ATTEMPTS):
-            await comfy.render(job, path)
-            if not cut_out(path):
+            out = path if attempt == 0 else path.with_name(f"{path.stem}-try{attempt}.png")
+            await comfy.render(job, out)
+            tries.append((sheet_faults(out), attempt, out))
+            if not tries[-1][0]:
                 break
-            log.info("location sheet %s is a cut-out on white; drawing it again", key)
+            log.info("location sheet %s: %s; drawing it again", key, ", ".join(tries[-1][0]))
             job.seed += 1
+        best = min(tries, key=lambda t: (len(t[0]), t[1]))[2]
+        if best != path:
+            best.replace(path)
+        for *_, out in tries:
+            if out != path:
+                out.unlink(missing_ok=True)
         return True
     return False
 
 
 SET_ATTEMPTS = 3
+TOO_DARK = 25  # mean brightness (0-255) below which a sheet doesn't show its place
+
+
+def sheet_faults(path) -> list[str]:
+    """What makes a location sheet unusable as the picture of its place."""
+    faults = []
+    if cut_out(path):
+        faults.append("a cut-out on white")
+    with Image.open(path) as im:
+        if np.asarray(im.convert("L")).mean() < TOO_DARK:
+            faults.append("too dark")
+    return faults
 
 
 def cut_out(path, band: float = 0.03, share: float = 0.35) -> bool:
@@ -663,7 +684,8 @@ def design_set_prompt(bible: dict, theme: themes.Theme, loc: dict, lighting: dic
     world = _place_world(style, loc)
     things = entry_tags(bible, place_entries(bible, loc.get("entries") or []))
     return (f"{_tags_once(DESIGN_QUALITY, 'no humans, scenery', without_person_detail(style.get('positive_prefix', '')), theme.positive)}.\n"
-            f"{what}{f' ({world})' if world else ''}, as an empty background with no people: "
+            f"{what}{f' ({world})' if world else ''}, as an empty background with no people, the whole place "
+            f"clearly visible: "
             f"{_join(place_tags(loc, 'establishing'), things)}. "
             f"Light: {lighting.get('tags', '')}.")
 

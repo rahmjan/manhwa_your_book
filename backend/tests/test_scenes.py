@@ -79,7 +79,7 @@ def test_drawing_goes_from_the_smallest_pieces_up(monkeypatch):
     async def fake_render(job, out):
         drawn.append((out.relative_to(pipeline.config.series_dir(78)).as_posix(), job))
         out.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (job.width, job.height)).save(out)
+        Image.new("RGB", (job.width, job.height), (128, 128, 128)).save(out)
 
     async def no_models(kind):
         return []
@@ -127,7 +127,7 @@ def test_entry_pictures_plain_objects_and_abilities_in_use(monkeypatch):
     async def fake_render(job, out):
         drawn[out.stem] = job
         out.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (job.width, job.height)).save(out)
+        Image.new("RGB", (job.width, job.height), (128, 128, 128)).save(out)
 
     monkeypatch.setattr(comfy, "render", fake_render)
     bible = _bible()
@@ -193,7 +193,7 @@ def test_overlay_pictures_glow(monkeypatch):
     async def fake_render(job, out):
         drawn[out.stem] = job
         out.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (job.width, job.height)).save(out)
+        Image.new("RGB", (job.width, job.height), (128, 128, 128)).save(out)
 
     monkeypatch.setattr(comfy, "render", fake_render)
     bible = _bible()
@@ -221,7 +221,7 @@ def test_design_model_draws_things_and_places_in_sentences(monkeypatch):
     async def fake_render(job, out):
         drawn[out.stem] = job
         out.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (job.width, job.height)).save(out)
+        Image.new("RGB", (job.width, job.height), (128, 128, 128)).save(out)
 
     async def design_model(place=False):
         return ANIMA
@@ -314,3 +314,22 @@ def test_faction_figures_take_their_members_sex():
     assert pipeline.members_sex(bible, "guard") == "boy"
     assert pipeline.members_sex(bible, "guild") is None  # no majority
     assert pipeline.members_sex(bible, "nobody") is None
+
+
+def test_dark_or_cut_out_sheets_are_drawn_again_and_the_best_kept(monkeypatch):
+    shades = iter([5, 250, 90])  # too dark, blank white, fine
+    drawn = []
+
+    async def fake_render(job, out):
+        drawn.append(job.seed)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 48), (next(shades),) * 3).save(out)
+
+    monkeypatch.setattr(comfy, "render", fake_render)
+    bible = _bible()
+    bible["locations"] = [{"id": "room", "name": "Room", "tags": "indoors", "lightings": [{"id": "night", "tags": "dark"}]}]
+    series = Series(id=83, title="t", start_url="u", bible=bible)
+    asyncio.run(pipeline.draw_next_set(series, ["room/night"]))
+    path = pipeline.set_path(83, "room/night")
+    assert len(drawn) == 3 and drawn[1] == drawn[0] + 1
+    assert Image.open(path).getpixel((0, 0))[0] == 90 and not list(path.parent.glob("*-try*"))
