@@ -9,6 +9,7 @@ The script is the only source for drawing, so it must contain everything the art
 1. bible_update (decide this first):
    - new_characters: named characters appearing for the first time who speak, matter, or may return,
      each with one look "<id>_v1" and their age as the text states it (estimate "about N" if unstated).
+     Never sexualize a character under 18 (no tags about breasts, curves or allure, no revealing clothes).
      Take their appearance from the target chapter AND the following chapters: a permanent trait (hair,
      eyes, age, build, scars) first described later already applies now. Spell names as the text does.
      Someone who is already in the bible under another name or description is NOT new.

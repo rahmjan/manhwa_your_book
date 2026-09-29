@@ -384,6 +384,30 @@ def appearance(tags: str) -> str:
     return tags
 
 
+# Tags that sexualize a body. A character under 18 is never drawn with them, whatever the bible says.
+_SEXUALIZING = re.compile(
+    r"\b(?:voluptuous|curvy|busty|sexy|seductive|sensual|alluring|revealing|skimpy|cleavage|underboob|sideboob|"
+    r"(?:large|huge|big|ample|full|medium|small|flat)\s+(?:breasts?|chest|bust)|breasts?|thighs?|"
+    r"low[- ]?(?:cut|neckline)|plunging|see-through|lingerie|tight[- ]fitting|form[- ]fitting)\b", re.I)
+MINOR_NEGATIVE = "nsfw, cleavage, large breasts, revealing clothes, low neckline, sexy, lingerie"
+
+
+def is_minor(char: dict) -> bool:
+    """True when the character's age (as the bible states it: "15", "13-14", "about 14") is under 18."""
+    ages = [int(n) for n in re.findall(r"\d+", str(char.get("age", "")))]
+    return bool(ages) and max(ages) < 18
+
+
+def modest(tags: str) -> str:
+    return ", ".join(t for t in _split(tags) if not _SEXUALIZING.search(t))
+
+
+def look_tags(char: dict, look: dict) -> str:
+    """A look's appearance and worn outfit as prompt tags (modest for a minor)."""
+    tags = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")))
+    return modest(tags) if is_minor(char) else tags
+
+
 def worn_only(tags: str) -> str:
     """Drop outfit tags for weapons and other items a character could hold."""
     return ", ".join(t for t in _split(tags) if not _HELD_ITEM.search(t))
@@ -488,10 +512,9 @@ async def draw_next_reference(series: Series, look_ids: list[str], use_refs: boo
             _person(look.get("appearance_tags", ""), char.get("gender", "")) or "", "")
         prefix = _join(style.get("positive_prefix", ""), model_positive, sex, world)
         # The outfit (worn items only) keeps the collar and era right in the portraits too.
-        person = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")),
-                       worn_entry_tags(series.bible, look.get("entries") or []))
+        person = _join(look_tags(char, look), worn_entry_tags(series.bible, look.get("entries") or []))
         look_negative = _join(negative, sex_negative([_person(look.get("appearance_tags", ""), char.get("gender", ""))],
-                                                     person))
+                                                     person), MINOR_NEGATIVE if is_minor(char) else "")
         if not body.exists():
             refs = []
             for eid in look_entries(series.bible, look.get("entries") or []):
@@ -848,7 +871,7 @@ def ability_user(bible: dict, entry: dict) -> tuple[str, str | None]:
     look = bible_mod.latest_look(owner)
     sex = {"boy": "1boy, male focus", "girl": "1girl"}.get(
         _person(look.get("appearance_tags", ""), owner.get("gender", "")) or "", "")
-    return _join(sex, appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", ""))), look["id"]
+    return _join(sex, look_tags(owner, look)), look["id"]
 
 
 async def draw_next_entry(series: Series, ids: list[str], doing=_quiet) -> bool:
@@ -1157,8 +1180,8 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
     for m, mask in zip(cast, masks):
         char, look = known[m["look"]]
         # A held item comes from the pose; outfit items would be put in the hands of every panel.
-        tags = _join(appearance(look.get("appearance_tags", "")), worn_only(look.get("outfit_tags", "")),
-                     worn_entry_tags(bible, look.get("entries") or []), inside(m.get("pose", "")))
+        pose = modest(m.get("pose", "")) if is_minor(char) else m.get("pose", "")
+        tags = _join(look_tags(char, look), worn_entry_tags(bible, look.get("entries") or []), inside(pose))
         persons.append(tags)
         face, body = ref_paths(series.id, m["look"])
         angle = view_angle(f"{m.get('pose', '')}, {panel.get('art_prompt', '')}")
@@ -1203,6 +1226,7 @@ def panel_job(series: Series, ch: Chapter, i: int) -> comfy.Job:
         negative=_join(style.get("negative", ""), model_negative, theme.negative, world_negative, PANEL_NEGATIVE,
                        VEHICLE_INSIDE_NEGATIVE if vehicle_inside(loc) else "",
                        SOLO_NEGATIVE.get(people[0] or "", "") if len(people) == 1 and not creatures else "",
+                       MINOR_NEGATIVE if any(is_minor(known[m["look"]][0]) for m in cast) else "",
                        sex_negative(people, _join(positive, *persons))),
         width=w, height=h,
         seed=versions.seed(panel_path(ch, i), f"{series.id}:{ch.number}:{i}"),
@@ -1241,8 +1265,8 @@ def design_panel_job(series: Series, ch: Chapter, i: int, design: comfy.Design,
         known_entries = bible_mod.entries(bible)
         described = [{"position": m.get("position", "center"), "tags": _join(
             f"{m.get('position', 'center')}: {looks[m['look']][0].get('name', '')}",
-            appearance(looks[m["look"]][1].get("appearance_tags", "")),
-            worn_only(looks[m["look"]][1].get("outfit_tags", "")), m.get("pose", ""))}
+            look_tags(*looks[m["look"]]),
+            modest(m.get("pose", "")) if is_minor(looks[m["look"]][0]) else m.get("pose", ""))}
             for m in panel.get("cast", []) if m["look"] in looks]
         described += [{"position": c.get("position", "center"), "tags": _join(
             f"{c.get('position', 'center')}: {known_entries[c['entry']][1].get('name', c['entry'])}",

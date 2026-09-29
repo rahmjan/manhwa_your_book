@@ -238,3 +238,20 @@ def test_solo_panels_negate_a_second_person():
                 "cast": [{"look": "leylin_v1", "position": "left", "pose": "a"},
                          {"look": "george_v1", "position": "right", "pose": "b"}]})
     assert "multiple boys" in solo.negative and "multiple boys" not in two.negative
+
+
+def test_minors_are_never_sexualized():
+    series = _series()
+    series.bible["characters"].append(
+        {"id": "bessita", "name": "Bessita", "gender": "female", "age": "15",
+         "looks": [{"id": "bessita_v1", "appearance_tags": "1girl, teenage girl, long hair, voluptuous, large breasts",
+                    "outfit_tags": "red tight-fitting dress, low neckline, long sleeves"}]})
+    ch = Chapter(series_id=1, number=1, url="u", script={"panels": [{
+        "shot": "close-up", "location": "carriage", "art_prompt": "x",
+        "cast": [{"look": "bessita_v1", "position": "center", "pose": "hands clasped, cleavage, hand on hip"}]}]})
+    job = pipeline.panel_job(series, ch, 0)
+    for word in ("voluptuous", "breasts", "low neckline", "tight-fitting", ", cleavage"):
+        assert word not in job.positive
+    assert "long sleeves" in job.positive and "hand on hip" in job.positive and "cleavage" in job.negative
+    assert pipeline.is_minor({"age": "13-14"}) and pipeline.is_minor({"age": "about 14"})
+    assert not pipeline.is_minor({"age": "about 45"}) and not pipeline.is_minor({"age": ""})

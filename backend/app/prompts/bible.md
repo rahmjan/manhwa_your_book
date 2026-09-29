@@ -53,6 +53,9 @@ Rules:
     eye color, skin, build, face marks. Be specific and distinctive so characters are easy to tell apart.
     Use the image model's (danbooru) tags: "blonde hair", not "golden hair" or "fair hair".
     No clothing, and no temporary things like wounds, bandages, or blood (those go into panel poses).
+    Never sexualize a character under 18: no tags about their breasts, curves, figure or allure
+    ("voluptuous", "large breasts", "sexy"), and no revealing or low-cut clothes in their outfit tags,
+    even if the text dwells on it. Describe them as the age they are.
   - outfit_tags = what the text says they wear at their first appearance, as tags of the series' era
     ("tunic, doublet, breeches, cloak" in a medieval world, not "jacket, trousers, pants" that the image
     model draws as modern clothes). Worn things only: no weapons or items that could end up in the
