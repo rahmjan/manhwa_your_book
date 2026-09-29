@@ -1584,6 +1584,11 @@ async def render_next_panel(session: Session, series: Series, ch: Chapter) -> No
 
 
 def letter(session: Session, series: Series, ch: Chapter) -> None:
+    if not all(panel_path(ch, i).exists() for i in range(len(ch.script["panels"]))):
+        # A panel was sent to be drawn again after the chapter was drawn (while it was being lettered).
+        ch.status = ChapterStatus.scripted
+        _touch(session, ch)
+        return
     images = []
     for i, p in enumerate(ch.script["panels"]):
         positions = [m.get("position", "center") for m in panel_people(p)]  # the regions they were drawn in

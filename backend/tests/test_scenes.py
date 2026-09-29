@@ -431,3 +431,16 @@ def test_panels_with_more_faces_than_people_are_drawn_again(monkeypatch, tmp_pat
     assert pipeline.panel_faults(solo, path) == ["more faces than people"]  # the small one doesn't count
     assert not pipeline.panel_faults({**solo, "extras": [{"tags": "1girl"}]}, path)
     assert not pipeline.panel_faults({**solo, "shot": "wide"}, path)
+
+
+def test_lettering_a_chapter_with_a_panel_missing_draws_it_first():
+    ch = Chapter(series_id=87, number=1, url="u", status="rendered",
+                 script={"panels": [{"shot": "medium", "cast": [], "bubbles": []}]})
+
+    class Session:
+        def add(self, obj): pass
+        def commit(self): pass
+        def refresh(self, obj): pass
+
+    pipeline.letter(Session(), Series(id=87, title="t", start_url="u", bible=_bible()), ch)
+    assert ch.status == "scripted"
