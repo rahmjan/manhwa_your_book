@@ -68,6 +68,15 @@ def _text_box(text: str, f) -> tuple[int, int]:
     return int(r - l + 0.5), int(b - t + 0.5)
 
 
+def _centered_text(d: ImageDraw.ImageDraw, box, text: str, f, fill) -> None:
+    """Text whose ink is centered in `box`. Drawn at the box's corner plus padding, it sat low and
+    left: fonts start their ink below and right of the point they are drawn at."""
+    l, t, r, b = _probe.multiline_textbbox((0, 0), text, font=f, align="center", spacing=6)
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    d.multiline_text((round(cx - (l + r) / 2), round(cy - (t + b) / 2)), text, font=f, fill=fill,
+                     align="center", spacing=6)
+
+
 # ---- where is the empty space? --------------------------------------------------------
 
 @lru_cache
@@ -179,7 +188,7 @@ def _gutter_box(text: str, kind: str, width: int) -> Image.Image:
     else:
         d.rectangle(box, fill=(250, 246, 232), outline=INK, width=2)
         fg = INK
-    d.multiline_text((x0 + pad, 10 + pad), wrapped, font=f, fill=fg, align="center", spacing=6)
+    _centered_text(d, box, wrapped, f, fg)
     return img
 
 
@@ -192,8 +201,9 @@ def _gutter_speech(text: str, width: int) -> Image.Image:
     img = Image.new("RGB", (width, th + pad_y * 2 + 20), BG)
     d = ImageDraw.Draw(img)
     x0 = (width - tw) // 2 - pad_x
-    d.rounded_rectangle((x0, 10, x0 + tw + pad_x * 2, 10 + th + pad_y * 2), 40, fill=BG, outline=INK, width=3)
-    d.multiline_text((x0 + pad_x, 10 + pad_y), wrapped, font=f, fill=INK, align="center", spacing=6)
+    box = (x0, 10, x0 + tw + pad_x * 2, 10 + th + pad_y * 2)
+    d.rounded_rectangle(box, 40, fill=BG, outline=INK, width=3)
+    _centered_text(d, box, wrapped, f, INK)
     return img
 
 
@@ -282,7 +292,7 @@ def _draw_bubble(img: Image.Image, placer: Placer, bubble: dict, speaker_x: dict
         for tx in targets:
             _tail(d, box, placer.speaker_point(tx), BG, outline)
         d.ellipse(box, fill=BG, outline=outline, width=width)
-    d.multiline_text((x + pad_x, y + pad_y), wrapped, font=f, fill=INK, align="center", spacing=6)
+    _centered_text(d, box, wrapped, f, INK)
     return True
 
 

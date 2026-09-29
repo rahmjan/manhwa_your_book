@@ -134,3 +134,21 @@ def test_sfx_ink_stays_in_its_box():
                      stroke_width=L.SFX_STROKE, stroke_fill=L.INK)
     box = _Image.eval(img.convert("L"), lambda v: 255 if v < 250 else 0).getbbox()
     assert box[0] >= 99 and box[1] >= 99 and box[2] <= 100 + tw + 1 and box[3] <= 100 + th + 1
+
+
+def test_bubble_text_is_centered(tmp_path, monkeypatch):
+    boxes = _spy_places(monkeypatch)
+    src = tmp_path / "flat.png"
+    Image.new("RGB", (832, 1216), (90, 90, 90)).save(src)
+    for kind in ("thought", "speech", "shout"):
+        boxes.clear()
+        out = np.asarray(letter_panel(src, {"bubbles": [{"type": kind, "speakers": [], "text": "My head really hurts..."}]},
+                                      {}).convert("L"))
+        x0, y0, x1, y1 = boxes[0]
+        inset = 14 if kind == "thought" else (x1 - x0) // 5
+        inner = out[y0 + 10:y1 - 10, x0 + inset:x1 - inset]
+        ys, xs = np.nonzero(inner < 100)
+        text_cx = x0 + inset + (xs.min() + xs.max()) / 2
+        text_cy = y0 + 10 + (ys.min() + ys.max()) / 2
+        assert abs(text_cx - (x0 + x1) / 2) <= 2, kind
+        assert abs(text_cy - (y0 + y1) / 2) <= 2, kind
